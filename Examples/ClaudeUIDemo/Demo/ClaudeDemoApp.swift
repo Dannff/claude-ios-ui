@@ -953,17 +953,13 @@ struct ClaudeDemoApp: App {
             state.code.agentStreamingStatus =
                 step == 0 ? "Reasoning with XML tools…" : "Step \(step + 1): analyzing tool results…"
 
-            let wireMessages = Self.buildCodeAgentWireHistory(
-                turns: sessionSnapshot.turns, includeImageURLs: true)
             let rawOutput: String
 
             do {
-                rawOutput = try await OpenAICompatibleClient.completeWireConversation(
+                rawOutput = try await OpenAICompatibleClient.completeCodeAgentTurns(
                     configuration: byok,
                     systemPrompt: sysPrompt,
-                    wireMessages: wireMessages,
-                    fallbackWireMessagesWithoutImages: Self.buildCodeAgentWireHistory(
-                        turns: sessionSnapshot.turns, includeImageURLs: false)
+                    turns: sessionSnapshot.turns
                 ) { _, accumulated in
                     state.code.agentStreamingThinking = ClaudeXMLToolParser.extractThinking(accumulated)
                     state.code.agentStreamingProse = ClaudeXMLToolParser.extractVisibleProse(accumulated)
@@ -1058,34 +1054,6 @@ struct ClaudeDemoApp: App {
         persistWorkspace()
     }
 
-    private static func buildCodeAgentWireHistory(
-        turns: [ClaudeCodeAgentTurn], includeImageURLs: Bool
-    ) -> [[String: Any]] {
-        var wire: [[String: Any]] = []
-        for turn in turns {
-            switch turn.role {
-            case .user:
-                let msgText =
-                    turn.text.isEmpty && !turn.attachments.isEmpty
-                    ? "Inspect the attached file(s)/image(s) imported into the workspace."
-                    : turn.text
-                wire.append(
-                    OpenAICompatibleClient.buildWireMessage(
-                        role: "user", text: msgText, payloads: turn.attachments,
-                        includeImageURLs: includeImageURLs))
-            case .assistant:
-                let rawContent = turn.rawModelOutput.isEmpty ? turn.text : turn.rawModelOutput
-                wire.append(["role": "assistant", "content": rawContent])
-                let finishedExecs = turn.toolExecutions.filter { $0.status != .awaitingApproval }
-                if !finishedExecs.isEmpty {
-                    let xmlFeedback = ClaudeXMLToolParser.formatToolResults(finishedExecs)
-                    wire.append(["role": "user", "content": xmlFeedback])
-                }
-            }
-        }
-        return wire
-    }
-
     // MARK: - Routines Management & Execution
 
     private func handleRoutineAction(_ routineAction: RoutineAction) {
@@ -1156,11 +1124,10 @@ struct ClaudeDemoApp: App {
             let prompt =
                 "Convert this automation request into concise, actionable software agent instructions "
                 + "(plain text, 2-4 sentences, no markdown headings):\n\n\(cleaned)"
-            if let refined = try? await OpenAICompatibleClient.completeWireConversation(
+            if let refined = try? await OpenAICompatibleClient.completeCodeAgentTurns(
                 configuration: byok,
                 systemPrompt: "You write concise automation prompts for a coding agent.",
-                wireMessages: [["role": "user", "content": prompt]],
-                fallbackWireMessagesWithoutImages: nil,
+                turns: [.init(role: .user, text: prompt)],
                 onProgress: { _, _ in }),
                 !refined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             {
@@ -1931,29 +1898,35 @@ enum OpenAICompatibleClient {
             onProgress: onProgress)
     }
 
-    static func completeWireConversation(
+    static func completeCodeAgentTurns(
         configuration: ClaudeBYOKConfiguration,
         systemPrompt: String,
-        wireMessages: [[String: Any]],
-        fallbackWireMessagesWithoutImages: [[String: Any]]?,
+        turns: [ClaudeCodeAgentTurn],
         onProgress: @escaping @MainActor @Sendable (_ delta: String, _ accumulated: String) -> Void
     ) async throws -> String {
         guard let url = configuration.resolvedChatCompletionsURL else { throw OpenAICompatibleError.invalidEndpoint }
         let model = configuration.trimmedModelID
         guard !model.isEmpty else { throw OpenAICompatibleError.missingModel }
 
+        let hasAnyImagePayload = turns.contains { turn in
+            turn.attachments.contains { $0.kind == .image && $0.dataURL != nil }
+        }
+
         var fullMessages: [[String: Any]] = []
         if !systemPrompt.isEmpty {
             fullMessages.append(["role": "system", "content": systemPrompt])
         }
-        fullMessages.append(contentsOf: wireMessages)
+        fullMessages.append(contentsOf: buildCodeAgentWireHistory(turns: turns, includeImageURLs: true))
 
-        let fullFallback: [[String: Any]]? = fallbackWireMessagesWithoutImages.map { fb in
-            var arr: [[String: Any]] = []
-            if !systemPrompt.isEmpty { arr.append(["role": "system", "content": systemPrompt]) }
-            arr.append(contentsOf: fb)
-            return arr
-        }
+        let fullFallback: [[String: Any]]? =
+            hasAnyImagePayload
+            ? {
+                var arr: [[String: Any]] = []
+                if !systemPrompt.isEmpty { arr.append(["role": "system", "content": systemPrompt]) }
+                arr.append(contentsOf: buildCodeAgentWireHistory(turns: turns, includeImageURLs: false))
+                return arr
+            }()
+            : nil
 
         return try await executeStreamingOrSingleRequest(
             url: url,
@@ -1962,6 +1935,34 @@ enum OpenAICompatibleClient {
             wireMessages: fullMessages,
             fallbackWireMessagesWithoutImages: fullFallback,
             onProgress: onProgress)
+    }
+
+    private static func buildCodeAgentWireHistory(
+        turns: [ClaudeCodeAgentTurn], includeImageURLs: Bool
+    ) -> [[String: Any]] {
+        var wire: [[String: Any]] = []
+        for turn in turns {
+            switch turn.role {
+            case .user:
+                let msgText =
+                    turn.text.isEmpty && !turn.attachments.isEmpty
+                    ? "Inspect the attached file(s)/image(s) imported into the workspace."
+                    : turn.text
+                wire.append(
+                    buildWireMessage(
+                        role: "user", text: msgText, payloads: turn.attachments,
+                        includeImageURLs: includeImageURLs))
+            case .assistant:
+                let rawContent = turn.rawModelOutput.isEmpty ? turn.text : turn.rawModelOutput
+                wire.append(["role": "assistant", "content": rawContent])
+                let finishedExecs = turn.toolExecutions.filter { $0.status != .awaitingApproval }
+                if !finishedExecs.isEmpty {
+                    let xmlFeedback = ClaudeXMLToolParser.formatToolResults(finishedExecs)
+                    wire.append(["role": "user", "content": xmlFeedback])
+                }
+            }
+        }
+        return wire
     }
 
     private static func executeStreamingOrSingleRequest(
