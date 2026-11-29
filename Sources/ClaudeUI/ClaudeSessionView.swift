@@ -203,8 +203,10 @@
                     get: { state.media.viewer?.kind == .image ? state.media.viewer : nil },
                     set: { if $0 == nil { onAction(.media(.close)) } })
             ) { item in
-                ClaudeMediaViewer(item: item, controlsVisible: state.media.controlsVisible, mediaContent: mediaContent)
-                { onAction(.media($0)) }
+                ClaudeMediaViewer(
+                    item: item, controlsVisible: state.media.controlsVisible,
+                    mediaContent: resolvedMediaContent
+                ) { onAction(.media($0)) }
             }
             .sheet(
                 item: Binding(
@@ -288,22 +290,15 @@
                             sheet = .settings
                         }
                     }
-                    starterChip("globe", "Web Search (DDG)") {
-                        if !state.webSearchEnabled { onAction(.toggleWebSearch) }
-                        if state.draft.isEmpty { state.draft = "/search " }
+                    starterChip("paperclip", "Attach Image or File") {
+                        sheet = .attachments
+                    }
+                    starterChip("globe", isWebSearchActive ? "Web Search: On" : "Web Search") {
+                        onAction(.toggleWebSearch)
                         focused = true
                     }
-                    starterChip("chevron.left.forwardslash.chevron.right", "HTML Live App") {
-                        state.draft = "/html Create a modern interactive "
-                        focused = true
-                    }
-                    starterChip("doc.text.magnifyingglass", "Summarize URL") {
-                        state.draft = "/read https://"
-                        focused = true
-                    }
-                    starterChip("function", "Calculator") {
-                        state.draft = "/calc "
-                        focused = true
+                    starterChip("chevron.left.forwardslash.chevron.right", "Code Agent") {
+                        onAction(.openCode)
                     }
                 }.padding(.horizontal, 20)
             }
@@ -433,8 +428,34 @@
             }
         }
 
+        private func findImagePayload(id: String) -> ClaudeAttachmentPayload? {
+            if let draftHit = state.attachmentPayloads.first(where: { $0.id == id && $0.kind == .image }) {
+                return draftHit
+            }
+            for msg in state.messages {
+                if let hit = msg.attachmentPayloads.first(where: { $0.id == id && $0.kind == .image }) {
+                    return hit
+                }
+            }
+            return nil
+        }
+
+        private func resolvedMediaContent(_ item: ClaudeMedia, _ context: ClaudeMediaContext) -> AnyView {
+            if let payload = findImagePayload(id: item.id),
+                let data = Data(base64Encoded: payload.base64Data),
+                let uiImg = UIImage(data: data)
+            {
+                if context == .viewer {
+                    return AnyView(Image(uiImage: uiImg).resizable().scaledToFit())
+                }
+                return AnyView(Image(uiImage: uiImg).resizable().scaledToFill())
+            }
+            return mediaContent(item, context)
+        }
+
         private func userMessageView(_ message: ChatMessage) -> some View {
-            VStack(alignment: .trailing, spacing: 9) {
+            let fileAttachments = message.attachmentPayloads.filter { $0.kind == .textFile }
+            return VStack(alignment: .trailing, spacing: 9) {
                 ForEach(message.media) { item in
                     Button {
                         onAction(.media(.open(item)))
@@ -442,7 +463,7 @@
                         if item.kind == .video {
                             ClaudeVideoFileCard(item: item)
                         } else {
-                            mediaContent(item, .message).frame(
+                            resolvedMediaContent(item, .message).frame(
                                 width: min(194, 200 * item.displayAspectRatio),
                                 height: min(200, 194 / item.displayAspectRatio)
                             ).clipped().clipShape(.rect(cornerRadius: 14))
@@ -455,6 +476,26 @@
                             onAction(.media(.copyFileName(item)))
                         }
                     }
+                }
+                ForEach(fileAttachments) { file in
+                    Button {
+                        selectTextTarget = .init(text: file.textContent)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc.text.fill")
+                                .font(.system(size: 18)).foregroundStyle(ClaudePalette.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(file.fileName).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                                Text("\(file.sizeSummary) · Tap to inspect")
+                                    .font(.system(size: 11)).foregroundStyle(ClaudePalette.secondary)
+                            }
+                        }.padding(.horizontal, 14).padding(.vertical, 10)
+                            .background(ClaudePalette.panel, in: .rect(cornerRadius: 16))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 16)
+                                    .stroke(ClaudePalette.ink.opacity(0.12), lineWidth: 0.6)
+                            }
+                    }.buttonStyle(.plain)
                 }
                 if !message.text.isEmpty {
                     HStack {
@@ -609,8 +650,8 @@
                                     focused = false
                                     onAction(.media(.open(item)))
                                 } label: {
-                                    mediaContent(item, .thumbnail).frame(width: 80, height: 80).clipped().clipShape(
-                                        .rect(cornerRadius: 16))
+                                    resolvedMediaContent(item, .thumbnail).frame(width: 80, height: 80).clipped()
+                                        .clipShape(.rect(cornerRadius: 16))
                                 }
                                 .accessibilityLabel(item.accessibilityDescription).accessibilityIdentifier(
                                     "media.draft." + item.id
@@ -648,7 +689,7 @@
                 }
                 TextField(
                     "", text: $state.draft,
-                    prompt: Text(state.messages.isEmpty ? "Chat or type /search, /html, /read…" : "Reply…")
+                    prompt: Text(state.messages.isEmpty ? "Chat with Claude" : "Reply…")
                         .foregroundStyle(ClaudePalette.secondary), axis: .vertical
                 )
                 .font(.system(size: 18)).lineLimit(1...16).fixedSize(horizontal: false, vertical: true).focused(

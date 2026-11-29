@@ -8,11 +8,14 @@ public struct ClaudeAttachmentPayload: Identifiable, Codable, Equatable, Sendabl
     public var mimeType: String
     public var base64Data: String
     public var textContent: String
+    public var ocrText: String
     public var aspectRatio: Double
+    public var byteCount: Int
 
     public init(
         id: String = UUID().uuidString, fileName: String, kind: Kind, mimeType: String = "text/plain",
-        base64Data: String = "", textContent: String = "", aspectRatio: Double = 1.0
+        base64Data: String = "", textContent: String = "", ocrText: String = "",
+        aspectRatio: Double = 1.0, byteCount: Int = 0
     ) {
         self.id = id
         self.fileName = fileName
@@ -20,12 +23,37 @@ public struct ClaudeAttachmentPayload: Identifiable, Codable, Equatable, Sendabl
         self.mimeType = mimeType
         self.base64Data = base64Data
         self.textContent = textContent
+        self.ocrText = ocrText
         self.aspectRatio = aspectRatio
+        self.byteCount = byteCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, fileName, kind, mimeType, base64Data, textContent, ocrText, aspectRatio, byteCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        fileName = try c.decode(String.self, forKey: .fileName)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType) ?? "text/plain"
+        base64Data = try c.decodeIfPresent(String.self, forKey: .base64Data) ?? ""
+        textContent = try c.decodeIfPresent(String.self, forKey: .textContent) ?? ""
+        ocrText = try c.decodeIfPresent(String.self, forKey: .ocrText) ?? ""
+        aspectRatio = try c.decodeIfPresent(Double.self, forKey: .aspectRatio) ?? 1.0
+        byteCount = try c.decodeIfPresent(Int.self, forKey: .byteCount) ?? 0
     }
 
     public var dataURL: String? {
         guard kind == .image, !base64Data.isEmpty else { return nil }
         return "data:\(mimeType);base64,\(base64Data)"
+    }
+
+    public var sizeSummary: String {
+        if byteCount > 0 { return ClaudeAttachmentExtractor.formatByteCount(byteCount) }
+        if !textContent.isEmpty { return "\(textContent.count) chars" }
+        return mimeType
     }
 }
 
@@ -34,14 +62,31 @@ public struct ClaudePersistedMessage: Identifiable, Codable, Equatable, Sendable
     public var isUser: Bool
     public var text: String
     public var searchSources: [ClaudeWebSearchResult]
+    public var attachmentPayloads: [ClaudeAttachmentPayload]
 
     public init(
-        id: UUID = UUID(), isUser: Bool, text: String, searchSources: [ClaudeWebSearchResult] = []
+        id: UUID = UUID(), isUser: Bool, text: String, searchSources: [ClaudeWebSearchResult] = [],
+        attachmentPayloads: [ClaudeAttachmentPayload] = []
     ) {
         self.id = id
         self.isUser = isUser
         self.text = text
         self.searchSources = searchSources
+        self.attachmentPayloads = attachmentPayloads
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, isUser, text, searchSources, attachmentPayloads
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        isUser = try c.decode(Bool.self, forKey: .isUser)
+        text = try c.decode(String.self, forKey: .text)
+        searchSources = try c.decodeIfPresent([ClaudeWebSearchResult].self, forKey: .searchSources) ?? []
+        attachmentPayloads =
+            try c.decodeIfPresent([ClaudeAttachmentPayload].self, forKey: .attachmentPayloads) ?? []
     }
 
     public init(from message: ChatMessage) {
@@ -49,12 +94,19 @@ public struct ClaudePersistedMessage: Identifiable, Codable, Equatable, Sendable
         self.isUser = (message.role == .user)
         self.text = message.text
         self.searchSources = message.searchSources
+        self.attachmentPayloads = message.attachmentPayloads
     }
 
     public func toChatMessage() -> ChatMessage {
-        ChatMessage(
+        let rebuiltMedia = attachmentPayloads.filter { $0.kind == .image }.map { img in
+            ClaudeMedia(
+                id: img.id, fileName: img.fileName, accessibilityDescription: img.fileName,
+                aspectRatio: img.aspectRatio, kind: .image)
+        }
+        return ChatMessage(
             id: id, role: isUser ? .user : .assistant, text: text,
-            searchSources: searchSources)
+            media: rebuiltMedia, searchSources: searchSources,
+            attachmentPayloads: attachmentPayloads)
     }
 }
 
@@ -192,6 +244,76 @@ public struct ClaudePersistedMemoryNote: Identifiable, Codable, Equatable, Senda
     }
 }
 
+public struct ClaudePersistedRoutine: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var instructions: String
+    public var repository: String
+    public var scheduleSummary: String
+    public var active: Bool
+    public var lastRunSummary: String?
+    public var updatedAt: Date
+
+    public init(
+        id: UUID = UUID(), name: String, instructions: String, repository: String = "",
+        scheduleSummary: String = "Daily at 9:00 AM", active: Bool = true,
+        lastRunSummary: String? = nil, updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.instructions = instructions
+        self.repository = repository
+        self.scheduleSummary = scheduleSummary
+        self.active = active
+        self.lastRunSummary = lastRunSummary
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct ClaudePersistedRepository: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var owner: String
+    public var name: String
+    public var defaultBranch: String
+    public var branches: [String]
+
+    public init(
+        id: String, owner: String, name: String, defaultBranch: String = "main", branches: [String] = ["main"]
+    ) {
+        self.id = id
+        self.owner = owner
+        self.name = name
+        self.defaultBranch = defaultBranch
+        self.branches = branches
+    }
+}
+
+public struct ClaudePersistedEnvironment: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var networkRaw: String
+    public var variables: String
+
+    public init(id: String = UUID().uuidString, name: String, networkRaw: String, variables: String = "") {
+        self.id = id
+        self.name = name
+        self.networkRaw = networkRaw
+        self.variables = variables
+    }
+}
+
+public struct ClaudePersistedDispatchMessage: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var isUser: Bool
+    public var text: String
+
+    public init(id: String = UUID().uuidString, isUser: Bool, text: String) {
+        self.id = id
+        self.isUser = isUser
+        self.text = text
+    }
+}
+
 public struct ClaudeWorkspaceSnapshot: Codable, Equatable, Sendable {
     public var fullName: String
     public var nickname: String
@@ -204,13 +326,23 @@ public struct ClaudeWorkspaceSnapshot: Codable, Equatable, Sendable {
     public var projects: [ClaudePersistedProject]
     public var artifacts: [ClaudePersistedArtifact]
     public var memoryNotes: [ClaudePersistedMemoryNote]
+    public var codeAgentSessions: [ClaudeCodeAgentSession]
+    public var codeRepositories: [ClaudePersistedRepository]
+    public var codeEnvironments: [ClaudePersistedEnvironment]
+    public var routines: [ClaudePersistedRoutine]
+    public var dispatchMessages: [ClaudePersistedDispatchMessage]
 
     public init(
         fullName: String = "", nickname: String = "", initials: String = "AI", instructions: String = "",
         appearanceRaw: String = ClaudeAppearance.dark.rawValue, hapticsEnabled: Bool = true,
         activeProjectID: UUID? = nil, conversations: [ClaudeConversationSummary] = [],
         projects: [ClaudePersistedProject] = [], artifacts: [ClaudePersistedArtifact] = [],
-        memoryNotes: [ClaudePersistedMemoryNote] = []
+        memoryNotes: [ClaudePersistedMemoryNote] = [],
+        codeAgentSessions: [ClaudeCodeAgentSession] = [],
+        codeRepositories: [ClaudePersistedRepository] = [],
+        codeEnvironments: [ClaudePersistedEnvironment] = [],
+        routines: [ClaudePersistedRoutine] = [],
+        dispatchMessages: [ClaudePersistedDispatchMessage] = []
     ) {
         self.fullName = fullName
         self.nickname = nickname
@@ -223,6 +355,42 @@ public struct ClaudeWorkspaceSnapshot: Codable, Equatable, Sendable {
         self.projects = projects
         self.artifacts = artifacts
         self.memoryNotes = memoryNotes
+        self.codeAgentSessions = codeAgentSessions
+        self.codeRepositories = codeRepositories
+        self.codeEnvironments = codeEnvironments
+        self.routines = routines
+        self.dispatchMessages = dispatchMessages
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case fullName, nickname, initials, instructions, appearanceRaw, hapticsEnabled, activeProjectID
+        case conversations, projects, artifacts, memoryNotes
+        case codeAgentSessions, codeRepositories, codeEnvironments, routines, dispatchMessages
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fullName = try c.decodeIfPresent(String.self, forKey: .fullName) ?? ""
+        nickname = try c.decodeIfPresent(String.self, forKey: .nickname) ?? ""
+        initials = try c.decodeIfPresent(String.self, forKey: .initials) ?? "AI"
+        instructions = try c.decodeIfPresent(String.self, forKey: .instructions) ?? ""
+        appearanceRaw =
+            try c.decodeIfPresent(String.self, forKey: .appearanceRaw) ?? ClaudeAppearance.dark.rawValue
+        hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? true
+        activeProjectID = try c.decodeIfPresent(UUID.self, forKey: .activeProjectID)
+        conversations = try c.decodeIfPresent([ClaudeConversationSummary].self, forKey: .conversations) ?? []
+        projects = try c.decodeIfPresent([ClaudePersistedProject].self, forKey: .projects) ?? []
+        artifacts = try c.decodeIfPresent([ClaudePersistedArtifact].self, forKey: .artifacts) ?? []
+        memoryNotes = try c.decodeIfPresent([ClaudePersistedMemoryNote].self, forKey: .memoryNotes) ?? []
+        codeAgentSessions =
+            try c.decodeIfPresent([ClaudeCodeAgentSession].self, forKey: .codeAgentSessions) ?? []
+        codeRepositories =
+            try c.decodeIfPresent([ClaudePersistedRepository].self, forKey: .codeRepositories) ?? []
+        codeEnvironments =
+            try c.decodeIfPresent([ClaudePersistedEnvironment].self, forKey: .codeEnvironments) ?? []
+        routines = try c.decodeIfPresent([ClaudePersistedRoutine].self, forKey: .routines) ?? []
+        dispatchMessages =
+            try c.decodeIfPresent([ClaudePersistedDispatchMessage].self, forKey: .dispatchMessages) ?? []
     }
 }
 

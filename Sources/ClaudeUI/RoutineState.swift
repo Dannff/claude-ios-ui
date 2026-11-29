@@ -37,18 +37,32 @@ public struct RoutineDraft: Equatable, Sendable {
     case newRoutine, cancel, manualSetup, backToDescription, edit(RoutineField, String)
     case draftRoutine(String), openOption(RoutineOption), selectFilter(RoutineFilter), create(RoutineDraft)
     case addSchedule, removeSchedule, toggleSchedule, setRepeat(RoutineRepeat), setTime(hour: Int, minute: Int)
+    case toggleActive(UUID), runNow(UUID), deleteRoutine(UUID)
 }
 public struct RoutineState: Equatable, Sendable {
     public private(set) var filter: RoutineFilter = .all
     public private(set) var editor: RoutineEditor?
     public var description = ""
     public var draft = RoutineDraft()
+    public var savedRoutines: [ClaudePersistedRoutine] = []
+    public var isDraftingWithAI = false
     public private(set) var scheduleExpanded = true
+    public var visibleRoutines: [ClaudePersistedRoutine] {
+        switch filter {
+        case .all: savedRoutines
+        case .active: savedRoutines.filter(\.active)
+        case .paused: savedRoutines.filter { !$0.active }
+        }
+    }
     public var canCreate: Bool {
         !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !draft.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.schedule != nil
     }
     public init() {}
+    public mutating func populateDraftAndOpenManual(_ generated: RoutineDraft) {
+        draft = generated
+        editor = .manual
+    }
     public mutating func reduce(_ action: RoutineAction) {
         switch action {
         case .newRoutine:

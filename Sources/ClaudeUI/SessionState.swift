@@ -7,15 +7,17 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     public var text: String
     public var media: [ClaudeMedia]
     public var searchSources: [ClaudeWebSearchResult]
+    public var attachmentPayloads: [ClaudeAttachmentPayload]
     public init(
         id: UUID = UUID(), role: Role, text: String, media: [ClaudeMedia] = [],
-        searchSources: [ClaudeWebSearchResult] = []
+        searchSources: [ClaudeWebSearchResult] = [], attachmentPayloads: [ClaudeAttachmentPayload] = []
     ) {
         self.id = id
         self.role = role
         self.text = text
         self.media = media
         self.searchSources = searchSources
+        self.attachmentPayloads = attachmentPayloads
     }
 }
 
@@ -49,7 +51,7 @@ public struct FeedbackSubmission: Equatable, Sendable {
 /// Intents are delivered to the integrating app; the UI has no networking or device access.
 @nonexhaustive public enum ClaudeAction: Equatable, Sendable {
     case send(String), stop, startDictation, stopDictation, cancelDictation, commitDictation
-    case newSession, selectModel(ClaudeModel), selectEffort(Effort), setAutomaticApproval(Bool)
+    case newSession, selectModel(ClaudeModel), selectBYOKModel(String), selectEffort(Effort), setAutomaticApproval(Bool)
     case setDeviceEnabled(Bool), toggleTemporary, startVoice, attach(String), removeAttachment(String)
     case attachPayload(ClaudeAttachmentPayload)
     case toggleWebSearch, selectActiveProject(UUID?)
@@ -113,13 +115,14 @@ public struct SessionState: Equatable, Sendable {
     public private(set) var editingMessageID: UUID?
     private var draftBeforeEditing = ""
     private var attachmentsBeforeEditing: [String] = []
+    private var attachmentPayloadsBeforeEditing: [ClaudeAttachmentPayload] = []
     private var mediaBeforeEditing: [ClaudeMedia] = []
     public private(set) var draftBeforeDictation = ""
     public init() {}
     public var canSend: Bool {
         phase == .idle
             && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
-                || !media.draft.isEmpty)
+                || !attachmentPayloads.isEmpty || !media.draft.isEmpty)
     }
     public var visibleMessages: [ChatMessage] {
         guard let editingMessageID, let index = messages.firstIndex(where: { $0.id == editingMessageID }) else {
@@ -131,6 +134,7 @@ public struct SessionState: Equatable, Sendable {
         editingMessageID = nil
         draftBeforeEditing = ""
         attachmentsBeforeEditing = []
+        attachmentPayloadsBeforeEditing = []
         mediaBeforeEditing = []
     }
     public mutating func reduce(_ action: ClaudeAction) {
@@ -138,10 +142,13 @@ public struct SessionState: Equatable, Sendable {
         case .send(let text):
             guard phase == .idle,
                 !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
-                    || !media.draft.isEmpty
+                    || !attachmentPayloads.isEmpty || !media.draft.isEmpty
             else { return }
+            let payloadNames = Set(attachmentPayloads.map(\.fileName))
+            let legacyAttachments = attachments.filter { !payloadNames.contains($0) }
             let attachmentText =
-                attachments.isEmpty ? "" : attachments.joined(separator: ", ") + (text.isEmpty ? "" : "\n")
+                legacyAttachments.isEmpty
+                ? "" : legacyAttachments.joined(separator: ", ") + (text.isEmpty ? "" : "\n")
             if let target = editingMessageID {
                 guard let index = messages.firstIndex(where: { $0.id == target && $0.role == .user }) else {
                     reduce(.cancelEditing)
@@ -149,11 +156,16 @@ public struct SessionState: Equatable, Sendable {
                 }
                 messages =
                     Array(messages.prefix(index)) + [
-                        .init(id: target, role: .user, text: attachmentText + text, media: media.draft)
+                        .init(
+                            id: target, role: .user, text: attachmentText + text, media: media.draft,
+                            attachmentPayloads: attachmentPayloads)
                     ]
                 clearEditing()
             } else {
-                messages.append(.init(role: .user, text: attachmentText + text, media: media.draft))
+                messages.append(
+                    .init(
+                        role: .user, text: attachmentText + text, media: media.draft,
+                        attachmentPayloads: attachmentPayloads))
             }
             draft = ""
             attachments = []
@@ -171,16 +183,19 @@ public struct SessionState: Equatable, Sendable {
             if editingMessageID == nil {
                 draftBeforeEditing = draft
                 attachmentsBeforeEditing = attachments
+                attachmentPayloadsBeforeEditing = attachmentPayloads
                 mediaBeforeEditing = media.draft
             }
             editingMessageID = target
             draft = message.text
-            attachments = []
+            attachments = message.attachmentPayloads.filter { $0.kind == .textFile }.map(\.fileName)
+            attachmentPayloads = message.attachmentPayloads
             media.draft = message.media
         case .cancelEditing:
             guard editingMessageID != nil else { return }
             draft = draftBeforeEditing
             attachments = attachmentsBeforeEditing
+            attachmentPayloads = attachmentPayloadsBeforeEditing
             media.draft = mediaBeforeEditing
             if phase == .recording || phase == .recordingPaused {
                 phase = .idle
@@ -292,6 +307,7 @@ public struct SessionState: Equatable, Sendable {
             dispatch.reduce(.reload)
         case .dispatch(let action): dispatch.reduce(action)
         case .selectModel(let value): model = value
+        case .selectBYOKModel(let modelID): settings.apiProvider.configuration.modelID = modelID
         case .selectEffort(let value): effort = value
         case .setAutomaticApproval(let value): automaticApproval = value
         case .setDeviceEnabled(let value): deviceEnabled = value

@@ -23,11 +23,17 @@ struct ClaudeDemoApp: App {
     @State private var persistedProjects: [ClaudePersistedProject] = []
     @State private var persistedArtifacts: [ClaudePersistedArtifact] = []
     @State private var persistedMemoryNotes: [ClaudePersistedMemoryNote] = []
+    @State private var persistedRepositories: [ClaudePersistedRepository] = []
+    @State private var persistedEnvironments: [ClaudePersistedEnvironment] = []
     @State private var attachedImages: [String: UIImage] = [:]
-    @State private var messageAttachmentPayloads: [UUID: [ClaudeAttachmentPayload]] = [:]
     @State private var speechController = SpeechSynthesizerController()
     @State private var dictationController = LiveSpeechDictationController()
+    @State private var voiceSilenceTask: Task<Void, Never>?
+    @State private var voiceLatestSpoken = ""
     @State private var dispatchTask: Task<Void, Never>?
+    @State private var dispatchStreamTask: Task<Void, Never>?
+    @State private var codeAgentTask: Task<Void, Never>?
+    @State private var routineDraftTask: Task<Void, Never>?
     @State private var accountTask: Task<Void, Never>?
     @State private var responseTask: Task<Void, Never>?
     @State private var providerTestTask: Task<Void, Never>?
@@ -66,8 +72,19 @@ struct ClaudeDemoApp: App {
                     .presentationDetents([.large]).presentationCornerRadius(40).presentationDragIndicator(.hidden)
             }
             .fullScreenCover(isPresented: $widgetCamera) {
-                ClaudeCameraView(onCancel: { widgetCamera = false }, onCapture: { _ in widgetCamera = false }) {
-                    LinearGradient(colors: [.gray, .black], startPoint: .top, endPoint: .bottom)
+                ClaudeUI_WidgetImagePicker { image in
+                    widgetCamera = false
+                    Task { @MainActor in
+                        let stamp = Int(Date().timeIntervalSince1970)
+                        if let payload = await ClaudeAttachmentExtractor.encodeImagePayload(
+                            image, fileName: "Capture-\(stamp).jpg")
+                        {
+                            handle(.newSession)
+                            handle(.attachPayload(payload))
+                        }
+                    }
+                } onCancel: {
+                    widgetCamera = false
                 }
             }
         }
@@ -75,9 +92,7 @@ struct ClaudeDemoApp: App {
 
     private func renderMediaContent(_ item: ClaudeMedia, _ presentation: ClaudeMediaPresentation) -> AnyView {
         if let image = attachedImages[item.id] {
-            return AnyView(
-                Image(uiImage: image).resizable().scaledToFill()
-            )
+            return AnyView(Image(uiImage: image).resizable().scaledToFill())
         }
         return demoMediaContent(item, presentation)
     }
@@ -128,7 +143,6 @@ struct ClaudeDemoApp: App {
             return
         }
 
-        // Real workspace initialization — zero mock data
         let snapshot = workspaceStore.load()
         if let savedBYOK = persistence.load() {
             state.settings.apiProvider.configuration = savedBYOK
@@ -162,6 +176,70 @@ struct ClaudeDemoApp: App {
         state.artifacts.items = snapshot.artifacts.map { $0.toClaudeArtifact() }
         persistedMemoryNotes = snapshot.memoryNotes
         rebuildMemoryFilesState()
+
+        // Code environments & repositories & sessions & routines
+        persistedEnvironments =
+            snapshot.codeEnvironments.isEmpty
+            ? [.init(id: "default", name: "Default", networkRaw: CodeNetworkAccess.full.rawValue, variables: "")]
+            : snapshot.codeEnvironments
+        syncCodeDraftConfiguration()
+        persistedRepositories = snapshot.codeRepositories
+        syncCodeRepositoriesState()
+        state.code.agentSessions = snapshot.codeAgentSessions
+        state.code.syncSessionSummaries()
+        state.code.routines.savedRoutines = snapshot.routines
+
+        // Dispatch state
+        let restoredDispatch = snapshot.dispatchMessages.map {
+            DispatchMessage(id: $0.id, isUser: $0.isUser, text: $0.text)
+        }
+        state.dispatch.replaceHostMessages(restoredDispatch)
+        syncDispatchConnectionStatus()
+    }
+
+    private func syncCodeDraftConfiguration() {
+        guard !isDemoFixtureMode else { return }
+        state.code.draft.greetingName = state.settings.profile.nickname
+        state.code.draft.environments = persistedEnvironments.map {
+            CodeEnvironment(id: $0.id, name: $0.name)
+        }
+        var envVars: [String: String] = [:]
+        for item in persistedEnvironments { envVars[item.id] = item.variables }
+        state.code.draft.environmentVariablesByID = envVars
+        if state.code.draft.selectedEnvironmentID == nil, let first = persistedEnvironments.first {
+            state.code.draft.selectedEnvironmentID = first.id
+            state.code.draft.environment = first.name
+        }
+        let byok = state.settings.apiProvider.configuration
+        state.code.draft.activeBYOKModelID = (byok.isEnabled && byok.isReady) ? byok.trimmedModelID : ""
+        state.code.draft.discoveredBYOKModels = state.settings.apiProvider.discoveredModels
+    }
+
+    private func syncCodeRepositoriesState() {
+        guard !isDemoFixtureMode else { return }
+        state.code.draft.repositories = persistedRepositories.map {
+            CodeRepository(id: $0.id, owner: $0.owner, name: $0.name, branch: $0.defaultBranch)
+        }
+        var map: [String: [CodeBranch]] = [:]
+        for repo in persistedRepositories {
+            map[repo.id] = repo.branches.map {
+                CodeBranch(id: $0, name: $0, isDefault: $0 == repo.defaultBranch)
+            }
+        }
+        state.code.draft.branchesByRepository = map
+    }
+
+    private func syncDispatchConnectionStatus() {
+        guard !isDemoFixtureMode else { return }
+        let byok = state.settings.apiProvider.configuration
+        state.dispatch.connection = (byok.isEnabled && byok.isReady) ? .online : .offline
+        if byok.isEnabled && byok.isReady {
+            state.devices.rows = [.init(id: "byok-host", name: byok.displayName, status: .connected)]
+            state.code.devices = [.init(id: "sandbox", name: "On-device XML Sandbox", detail: byok.shortModelLabel)]
+        } else {
+            state.devices.rows = []
+            state.code.devices = [.init(id: "sandbox", name: "On-device XML Sandbox", detail: "Configure API key")]
+        }
     }
 
     private func applyLaunchFlags(_ args: [String]) {
@@ -226,6 +304,8 @@ struct ClaudeDemoApp: App {
             state.settings.account = ClaudeAccountSummary(
                 email: "", accountLabel: "On-device workspace", planLabel: "Local")
         }
+        syncCodeDraftConfiguration()
+        syncDispatchConnectionStatus()
     }
 
     private func rebuildMemoryFilesState() {
@@ -244,6 +324,9 @@ struct ClaudeDemoApp: App {
 
     private func persistWorkspace() {
         guard !isDemoFixtureMode else { return }
+        let dispatchPersisted = state.dispatch.messages.map {
+            ClaudePersistedDispatchMessage(id: $0.id, isUser: $0.isUser, text: $0.text)
+        }
         let snap = ClaudeWorkspaceSnapshot(
             fullName: state.settings.profile.fullName,
             nickname: state.settings.profile.nickname,
@@ -255,7 +338,12 @@ struct ClaudeDemoApp: App {
             conversations: state.conversations,
             projects: persistedProjects,
             artifacts: persistedArtifacts,
-            memoryNotes: persistedMemoryNotes)
+            memoryNotes: persistedMemoryNotes,
+            codeAgentSessions: state.code.agentSessions,
+            codeRepositories: persistedRepositories,
+            codeEnvironments: persistedEnvironments,
+            routines: state.code.routines.savedRoutines,
+            dispatchMessages: dispatchPersisted)
         workspaceStore.save(snap)
     }
 
@@ -269,10 +357,14 @@ struct ClaudeDemoApp: App {
             state.conversations[index].updatedAt = Date()
             state.conversations[index].projectID = state.activeProjectID
         } else {
-            let firstUser = state.messages.first(where: { $0.role == .user })?.text ?? "Conversation"
+            let firstMsg = state.messages.first(where: { $0.role == .user })
+            let rawTitle =
+                firstMsg?.text.isEmpty == false
+                ? (firstMsg?.text ?? "Conversation")
+                : (firstMsg?.attachmentPayloads.first?.fileName ?? "Attachment analysis")
             let newConv = ClaudeConversationSummary(
                 id: state.activeConversationID ?? UUID(),
-                title: ClaudeConversationSummary.makeTitle(from: firstUser),
+                title: ClaudeConversationSummary.makeTitle(from: rawTitle),
                 updatedAt: Date(),
                 pinned: false,
                 projectID: state.activeProjectID,
@@ -295,17 +387,9 @@ struct ClaudeDemoApp: App {
             responseTask = nil
             speechController.stop()
             dictationController.stop()
+            voiceSilenceTask?.cancel()
         }
 
-        // Handle `/clear` slash command before adding a chat message
-        if case .send(let rawText) = action, ClaudeSlashCommand.parse(rawText) == .clear {
-            state.draft = ""
-            handle(.newSession)
-            return
-        }
-
-        // Capture pending rich attachment payloads before `state.reduce(.send)` clears them
-        let pendingPayloads = state.attachmentPayloads
         if case .attachPayload(let payload) = action, payload.kind == .image,
             let data = Data(base64Encoded: payload.base64Data), let img = UIImage(data: data)
         {
@@ -316,14 +400,14 @@ struct ClaudeDemoApp: App {
 
         switch action {
         case .send:
-            if let lastUser = state.messages.last(where: { $0.role == .user }), !pendingPayloads.isEmpty {
-                messageAttachmentPayloads[lastUser.id] = pendingPayloads
-            }
             triggerLightHaptic()
             startAssistantTurn()
         case .retry:
             triggerLightHaptic()
             startAssistantTurn()
+        case .selectBYOKModel:
+            persistence.save(state.settings.apiProvider.configuration)
+            refreshAccountSummary()
         case .startDictation:
             guard !isDemoFixtureMode else { return }
             dictationController.start(
@@ -332,6 +416,25 @@ struct ClaudeDemoApp: App {
                 onError: { _ in state.reduce(.cancelDictation) })
         case .stopDictation, .cancelDictation, .commitDictation:
             dictationController.stop()
+        case .startVoice:
+            guard !isDemoFixtureMode else { return }
+            beginHandsFreeVoiceListening()
+        case .endVoice:
+            voiceSilenceTask?.cancel()
+            dictationController.stop()
+            speechController.stop()
+        case .toggleVoiceInput:
+            guard !isDemoFixtureMode else { return }
+            if state.voiceInputEnabled {
+                beginHandsFreeVoiceListening()
+            } else {
+                voiceSilenceTask?.cancel()
+                dictationController.stop()
+            }
+        case .toggleVoiceOutput:
+            if state.voiceOutputMuted {
+                speechController.stop()
+            }
         case .selectConversation(let id):
             responseTask?.cancel()
             responseTask = nil
@@ -381,6 +484,7 @@ struct ClaudeDemoApp: App {
                 var updated = submission.profile
                 updated.initials = Self.computeInitials(fullName: updated.fullName, fallback: updated.initials)
                 state.settings.acknowledgeProfile(requestID: submission.id, profile: updated)
+                syncCodeDraftConfiguration()
                 persistWorkspace()
             }
         case .settings(.requestLogOut):
@@ -394,6 +498,10 @@ struct ClaudeDemoApp: App {
             persistedProjects = []
             persistedArtifacts = []
             persistedMemoryNotes = []
+            state.code.agentSessions = []
+            state.code.syncSessionSummaries()
+            state.code.routines.savedRoutines = []
+            state.dispatch.replaceHostMessages([])
             state.projects.projects = []
             state.artifacts.items = []
             rebuildMemoryFilesState()
@@ -435,8 +543,23 @@ struct ClaudeDemoApp: App {
                     state.dispatch.finishLoading(DemoHostResponses.dispatchWelcome, requestID: requestID)
                 }
             } else {
-                state.dispatch.finishLoading([], requestID: requestID)
+                syncDispatchConnectionStatus()
+                state.dispatch.finishLoading(state.dispatch.messages, requestID: requestID)
             }
+        case .dispatch(.submit(let text)):
+            guard !isDemoFixtureMode else { return }
+            submitDispatchTask(text)
+        case .dispatch(.stop):
+            dispatchStreamTask?.cancel()
+            state.dispatch.isStreaming = false
+        case .dispatch(.clearHistory):
+            guard !isDemoFixtureMode else { return }
+            dispatchStreamTask?.cancel()
+            state.dispatch.isStreaming = false
+            state.dispatch.replaceHostMessages([])
+            persistWorkspace()
+        case .code(let codeAction):
+            handleCodeAction(codeAction)
         case .devices(.openManage):
             guard let requestID = state.devices.accountRequestID else { return }
             accountTask?.cancel()
@@ -460,8 +583,6 @@ struct ClaudeDemoApp: App {
         case .devices(.closeManage):
             accountTask?.cancel()
             accountTask = nil
-        case .code(.copyRemoteCommand):
-            UIPasteboard.general.string = "claude rc"
         case .devices(.copyOrganizationID):
             UIPasteboard.general.string = state.devices.profile.organizationID
         case .markdown(_, .copyCode(let text)), .artifacts(.markdown(.copyCode(let text))):
@@ -488,6 +609,565 @@ struct ClaudeDemoApp: App {
             break
         }
     }
+
+    // MARK: - Hands-Free Voice Conversation Mode
+
+    private func beginHandsFreeVoiceListening() {
+        guard state.voiceActive, state.voiceInputEnabled, state.phase == .idle else { return }
+        voiceLatestSpoken = ""
+        dictationController.start(
+            onLevel: { _ in },
+            onTranscript: { partial in
+                let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, trimmed != voiceLatestSpoken else { return }
+                voiceLatestSpoken = trimmed
+                voiceSilenceTask?.cancel()
+                voiceSilenceTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    guard !Task.isCancelled, state.voiceActive, state.phase == .idle else { return }
+                    let spokenToSubmit = voiceLatestSpoken
+                    voiceLatestSpoken = ""
+                    dictationController.stop()
+                    handle(.send(spokenToSubmit))
+                }
+            },
+            onError: { _ in })
+    }
+
+    // MARK: - Dispatch Execution
+
+    private func submitDispatchTask(_ rawText: String) {
+        let prompt = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        state.dispatch.draft = ""
+        state.dispatch.appendHostMessage(.init(id: UUID().uuidString, isUser: true, text: prompt))
+
+        let byok = state.settings.apiProvider.configuration
+        let replyID = UUID().uuidString
+        guard byok.isEnabled, byok.isReady else {
+            state.dispatch.appendHostMessage(
+                .init(
+                    id: replyID, isUser: false,
+                    text: "Configure an API provider in **Settings → API provider** to dispatch autonomous tasks."))
+            persistWorkspace()
+            return
+        }
+
+        state.dispatch.appendHostMessage(.init(id: replyID, isUser: false, text: ""))
+        state.dispatch.isStreaming = true
+        let chatHistory = state.dispatch.messages.dropLast().map {
+            ChatMessage(role: $0.isUser ? .user : .assistant, text: $0.text)
+        }
+        let sysPrompt = buildWorkspaceSystemPrompt(byok: byok)
+        dispatchStreamTask?.cancel()
+        dispatchStreamTask = Task { @MainActor in
+            do {
+                try await OpenAICompatibleClient.complete(
+                    configuration: byok,
+                    messages: chatHistory,
+                    systemPrompt: sysPrompt,
+                    onStatus: { _ in },
+                    onSources: { _ in },
+                    onProgress: { _, accumulated in
+                        state.dispatch.updateHostMessage(id: replyID, text: accumulated)
+                    })
+            } catch is CancellationError {
+                return
+            } catch {
+                let currentText =
+                    state.dispatch.messages.first(where: { $0.id == replyID })?.text ?? ""
+                let nextText =
+                    currentText + (currentText.isEmpty ? "" : "\n\n") + "Error: " + error.localizedDescription
+                state.dispatch.updateHostMessage(id: replyID, text: nextText)
+            }
+            state.dispatch.isStreaming = false
+            persistWorkspace()
+        }
+    }
+
+    // MARK: - Code Area + Custom XML Tool Calling Agent
+
+    private func handleCodeAction(_ codeAction: CodeAction) {
+        guard !isDemoFixtureMode else { return }
+        switch codeAction {
+        case .search:
+            state.code.showingSearchBar.toggle()
+            if !state.code.showingSearchBar { state.code.searchQuery = "" }
+        case .openSession(let id):
+            if state.code.agentSessions.contains(where: { $0.id == id }) {
+                state.code.activeAgentSessionID = id
+            }
+        case .openDevice:
+            state.code.reduce(.newSession)
+        case .deleteSession(let id):
+            if state.code.activeAgentSessionID == id {
+                codeAgentTask?.cancel()
+                state.code.isAgentRunning = false
+                state.code.activeAgentSessionID = nil
+            }
+            let ws = ClaudeCodeSandboxWorkspace(sessionID: id)
+            try? FileManager.default.removeItem(at: ws.rootDirectory)
+            state.code.agentSessions.removeAll { $0.id == id }
+            state.code.syncSessionSummaries()
+            persistWorkspace()
+        case .toggleArchiveSession(let id):
+            if let idx = state.code.agentSessions.firstIndex(where: { $0.id == id }) {
+                state.code.agentSessions[idx].archived.toggle()
+                state.code.syncSessionSummaries()
+                persistWorkspace()
+            }
+        case .copyRemoteCommand:
+            UIPasteboard.general.string = state.settings.apiProvider.configuration.baseURL
+        case .editor(let draftAction):
+            handleCodeDraftAction(draftAction)
+        case .routines(let routineAction):
+            handleRoutineAction(routineAction)
+        case .agentSession(let sessionAction):
+            handleActiveCodeSessionAction(sessionAction)
+        default:
+            break
+        }
+    }
+
+    private func handleCodeDraftAction(_ draftAction: CodeDraftAction) {
+        switch draftAction {
+        case .selectBYOKModel(let modelID):
+            state.settings.apiProvider.configuration.modelID = modelID
+            persistence.save(state.settings.apiProvider.configuration)
+            refreshAccountSummary()
+        case .dictate:
+            dictationController.start(
+                onLevel: { _ in },
+                onTranscript: { spoken in state.code.draft.text = spoken },
+                onError: { _ in })
+        case .environment(.create(let envDraft)):
+            let cleaned = envDraft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return }
+            let newEnv = ClaudePersistedEnvironment(
+                name: cleaned, networkRaw: envDraft.network.rawValue, variables: envDraft.variables)
+            persistedEnvironments.append(newEnv)
+            syncCodeDraftConfiguration()
+            state.code.draft.selectedEnvironmentID = newEnv.id
+            state.code.draft.environment = newEnv.name
+            state.code.draft.environmentForm.reduce(.cancel)
+            persistWorkspace()
+        case .connectGitHubRepo(let rawInput):
+            connectGitHubRepository(rawInput)
+        case .submit(let submittedDraft):
+            dictationController.stop()
+            startNewCodeAgentSession(from: submittedDraft)
+        default:
+            break
+        }
+    }
+
+    private func connectGitHubRepository(_ rawInput: String) {
+        let cleaned =
+            rawInput
+            .replacingOccurrences(of: "https://github.com/", with: "")
+            .replacingOccurrences(of: ".git", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t"))
+        let parts = cleaned.split(separator: "/").map(String.init)
+        guard parts.count >= 2 else { return }
+        let owner = parts[0]
+        let name = parts[1]
+        let repoID = "\(owner)/\(name)".lowercased()
+        Task { @MainActor in
+            let branches = await ClaudeCodeSandboxWorkspace.fetchGitHubBranches(repo: "\(owner)/\(name)")
+            let branchNames = branches.map(\.name)
+            let defBranch = branches.first(where: \.isDefault)?.name ?? branchNames.first ?? "main"
+            let persisted = ClaudePersistedRepository(
+                id: repoID, owner: owner, name: name, defaultBranch: defBranch, branches: branchNames)
+            persistedRepositories.removeAll { $0.id == repoID }
+            persistedRepositories.insert(persisted, at: 0)
+            syncCodeRepositoriesState()
+            state.code.draft.repository = CodeRepository(
+                id: repoID, owner: owner, name: name, branch: defBranch)
+            persistWorkspace()
+        }
+    }
+
+    private func startNewCodeAgentSession(from submitted: CodeDraftState) {
+        let prompt = submitted.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty || !submitted.pendingAttachments.isEmpty else { return }
+        let sessionID = UUID().uuidString
+        let workspace = ClaudeCodeSandboxWorkspace(sessionID: sessionID)
+        for att in submitted.pendingAttachments {
+            workspace.importAttachment(att)
+        }
+        let envVars = submitted.selectedEnvironmentID.flatMap { submitted.environmentVariablesByID[$0] } ?? ""
+        let titleSource =
+            !prompt.isEmpty
+            ? prompt : (submitted.pendingAttachments.first?.fileName ?? "Workspace task")
+        let session = ClaudeCodeAgentSession(
+            id: sessionID,
+            title: ClaudeConversationSummary.makeTitle(from: titleSource),
+            updatedAt: Date(),
+            statusRaw: "working",
+            archived: false,
+            permissionRaw: submitted.permission.rawValue,
+            environmentName: submitted.environment,
+            environmentVariables: envVars,
+            repositoryOwner: submitted.repository?.owner ?? "",
+            repositoryName: submitted.repository?.name ?? "",
+            repositoryBranch: submitted.repository?.branch ?? "main",
+            effortRaw: submitted.effort.rawValue,
+            turns: [
+                ClaudeCodeAgentTurn(
+                    role: .user, text: prompt, attachments: submitted.pendingAttachments)
+            ])
+
+        state.code.draft.text = ""
+        state.code.draft.pendingAttachments = []
+        state.code.reduce(.closeNewSession)
+        state.code.agentSessions.insert(session, at: 0)
+        state.code.activeAgentSessionID = session.id
+        state.code.syncSessionSummaries()
+        persistWorkspace()
+        launchCodeAgentLoop(sessionID: session.id)
+    }
+
+    private func handleActiveCodeSessionAction(_ sessionAction: ClaudeCodeSessionAction) {
+        guard let activeID = state.code.activeAgentSessionID,
+            let sIdx = state.code.agentSessions.firstIndex(where: { $0.id == activeID })
+        else { return }
+
+        switch sessionAction {
+        case .back:
+            state.code.activeAgentSessionID = nil
+        case .stop:
+            codeAgentTask?.cancel()
+            state.code.isAgentRunning = false
+            state.code.agentStreamingThinking = ""
+            state.code.agentStreamingProse = ""
+            state.code.agentStreamingStatus = nil
+            state.code.agentSessions[sIdx].statusRaw = "idle"
+            state.code.syncSessionSummaries()
+            persistWorkspace()
+        case .setPermission(let mode):
+            state.code.agentSessions[sIdx].permission = mode
+            persistWorkspace()
+        case .sendFollowUp(let text, let attachments):
+            let ws = ClaudeCodeSandboxWorkspace(sessionID: activeID)
+            for att in attachments { ws.importAttachment(att) }
+            state.code.agentSessions[sIdx].turns.append(
+                ClaudeCodeAgentTurn(
+                    role: .user,
+                    text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    attachments: attachments))
+            state.code.agentSessions[sIdx].updatedAt = Date()
+            state.code.agentSessions[sIdx].statusRaw = "working"
+            state.code.syncSessionSummaries()
+            persistWorkspace()
+            launchCodeAgentLoop(sessionID: activeID)
+        case .approvePendingTools:
+            Task { @MainActor in
+                await executeApprovedCodeToolsAndResume(sessionID: activeID)
+            }
+        case .rejectPendingTools:
+            for tIdx in state.code.agentSessions[sIdx].turns.indices {
+                for eIdx in state.code.agentSessions[sIdx].turns[tIdx].toolExecutions.indices
+                where state.code.agentSessions[sIdx].turns[tIdx].toolExecutions[eIdx].status == .awaitingApproval {
+                    state.code.agentSessions[sIdx].turns[tIdx].toolExecutions[eIdx].status = .rejected
+                    state.code.agentSessions[sIdx].turns[tIdx].toolExecutions[eIdx].output =
+                        "User rejected this file modification."
+                }
+            }
+            state.code.agentSessions[sIdx].statusRaw = "idle"
+            state.code.syncSessionSummaries()
+            persistWorkspace()
+        case .saveFileToArtifacts(let path, let content):
+            let ext = (path as NSString).pathExtension.lowercased()
+            saveArtifactFromCode(language: ext.isEmpty ? "html" : ext, content: content)
+            triggerLightHaptic()
+        case .openExternalURL(let url):
+            UIApplication.shared.open(url)
+        }
+    }
+
+    @MainActor
+    private func executeApprovedCodeToolsAndResume(sessionID: String) async {
+        guard let sIdx = state.code.agentSessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        let workspace = ClaudeCodeSandboxWorkspace(sessionID: sessionID)
+        let repoSlug = state.code.agentSessions[sIdx].fullRepositorySlug
+        let branch = state.code.agentSessions[sIdx].repositoryBranch
+        for tIdx in state.code.agentSessions[sIdx].turns.indices {
+            for eIdx in state.code.agentSessions[sIdx].turns[tIdx].toolExecutions.indices {
+                guard state.code.agentSessions[sIdx].turns[tIdx].toolExecutions[eIdx].status == .awaitingApproval else {
+                    continue
+                }
+                let call = state.code.agentSessions[sIdx].turns[tIdx].toolExecutions[eIdx].call
+                let res = await workspace.executeTool(call, defaultRepoSlug: repoSlug, defaultBranch: branch)
+                state.code.agentSessions[sIdx].turns[tIdx].toolExecutions[eIdx].status =
+                    res.succeeded ? .succeeded : .failed
+                state.code.agentSessions[sIdx].turns[tIdx].toolExecutions[eIdx].output = res.output
+            }
+        }
+        persistWorkspace()
+        launchCodeAgentLoop(sessionID: sessionID)
+    }
+
+    private func launchCodeAgentLoop(sessionID: String) {
+        codeAgentTask?.cancel()
+        codeAgentTask = Task { @MainActor in
+            await runCodeAgentLoop(sessionID: sessionID)
+        }
+    }
+
+    @MainActor
+    private func runCodeAgentLoop(sessionID: String) async {
+        let byok = state.settings.apiProvider.configuration
+        guard let sIdx = state.code.agentSessions.firstIndex(where: { $0.id == sessionID }) else { return }
+
+        guard byok.isEnabled, byok.isReady else {
+            state.code.agentSessions[sIdx].turns.append(
+                ClaudeCodeAgentTurn(
+                    role: .assistant,
+                    text: "Configure an **OpenAI-compatible API provider** in **Settings → API provider** "
+                        + "to run the autonomous XML Code Agent."))
+            state.code.agentSessions[sIdx].statusRaw = "needsInput"
+            state.code.syncSessionSummaries()
+            persistWorkspace()
+            return
+        }
+
+        state.code.isAgentRunning = true
+        let workspace = ClaudeCodeSandboxWorkspace(sessionID: sessionID)
+
+        for step in 0..<8 {
+            if Task.isCancelled { break }
+            guard let curIdx = state.code.agentSessions.firstIndex(where: { $0.id == sessionID }) else { break }
+            let sessionSnapshot = state.code.agentSessions[curIdx]
+            let files = workspace.listEntries().map(\.relativePath)
+            let sysPrompt = ClaudeXMLToolParser.buildSystemPrompt(
+                permission: sessionSnapshot.permission,
+                repositorySlug: sessionSnapshot.fullRepositorySlug,
+                branch: sessionSnapshot.repositoryBranch,
+                environmentName: sessionSnapshot.environmentName,
+                environmentVariables: sessionSnapshot.environmentVariables,
+                workspaceFiles: files)
+
+            state.code.agentStreamingThinking = ""
+            state.code.agentStreamingProse = ""
+            state.code.agentStreamingStatus =
+                step == 0 ? "Reasoning with XML tools…" : "Step \(step + 1): analyzing tool results…"
+
+            let wireMessages = Self.buildCodeAgentWireHistory(
+                turns: sessionSnapshot.turns, includeImageURLs: true)
+            let rawOutput: String
+
+            do {
+                rawOutput = try await OpenAICompatibleClient.completeWireConversation(
+                    configuration: byok,
+                    systemPrompt: sysPrompt,
+                    wireMessages: wireMessages,
+                    fallbackWireMessagesWithoutImages: Self.buildCodeAgentWireHistory(
+                        turns: sessionSnapshot.turns, includeImageURLs: false)
+                ) { _, accumulated in
+                    state.code.agentStreamingThinking = ClaudeXMLToolParser.extractThinking(accumulated)
+                    state.code.agentStreamingProse = ClaudeXMLToolParser.extractVisibleProse(accumulated)
+                }
+            } catch is CancellationError {
+                break
+            } catch {
+                if let idx = state.code.agentSessions.firstIndex(where: { $0.id == sessionID }) {
+                    state.code.agentSessions[idx].turns.append(
+                        ClaudeCodeAgentTurn(role: .assistant, text: "Provider error: \(error.localizedDescription)"))
+                    state.code.agentSessions[idx].statusRaw = "needsInput"
+                }
+                break
+            }
+
+            if Task.isCancelled { break }
+            let thinking = ClaudeXMLToolParser.extractThinking(rawOutput)
+            let prose = ClaudeXMLToolParser.extractVisibleProse(rawOutput)
+            let calls = ClaudeXMLToolParser.extractToolCalls(rawOutput)
+
+            if calls.isEmpty {
+                if let idx = state.code.agentSessions.firstIndex(where: { $0.id == sessionID }) {
+                    state.code.agentSessions[idx].turns.append(
+                        ClaudeCodeAgentTurn(
+                            role: .assistant,
+                            text: prose.isEmpty ? rawOutput : prose,
+                            thinking: thinking,
+                            rawModelOutput: rawOutput))
+                    state.code.agentSessions[idx].updatedAt = Date()
+                    state.code.agentSessions[idx].statusRaw = "completed"
+                }
+                break
+            }
+
+            var executions: [ClaudeXMLToolExecution] = []
+            var pausedForApproval = false
+            let activePerm = sessionSnapshot.permission
+
+            for call in calls {
+                if ClaudeXMLToolParser.isMutatingTool(call.name) && activePerm == .plan {
+                    executions.append(
+                        ClaudeXMLToolExecution(
+                            call: call, status: .rejected,
+                            output: "Plan mode is active: file mutations are disabled. Present a plan instead."))
+                } else if ClaudeXMLToolParser.isMutatingTool(call.name) && activePerm == .acceptEdits {
+                    executions.append(
+                        ClaudeXMLToolExecution(
+                            call: call, status: .awaitingApproval,
+                            output: "Waiting for user approval in Accept edits mode."))
+                    pausedForApproval = true
+                } else {
+                    state.code.agentStreamingStatus = "Running XML <\(call.summaryLabel)>…"
+                    let res = await workspace.executeTool(
+                        call,
+                        defaultRepoSlug: sessionSnapshot.fullRepositorySlug,
+                        defaultBranch: sessionSnapshot.repositoryBranch)
+                    executions.append(
+                        ClaudeXMLToolExecution(
+                            call: call, status: res.succeeded ? .succeeded : .failed, output: res.output))
+                }
+            }
+
+            if let idx = state.code.agentSessions.firstIndex(where: { $0.id == sessionID }) {
+                state.code.agentSessions[idx].turns.append(
+                    ClaudeCodeAgentTurn(
+                        role: .assistant,
+                        text: prose,
+                        thinking: thinking,
+                        toolExecutions: executions,
+                        rawModelOutput: rawOutput))
+                state.code.agentSessions[idx].updatedAt = Date()
+                state.code.agentSessions[idx].statusRaw = pausedForApproval ? "needsInput" : "working"
+                state.code.syncSessionSummaries()
+                persistWorkspace()
+            }
+
+            if pausedForApproval {
+                break
+            }
+        }
+
+        state.code.isAgentRunning = false
+        state.code.agentStreamingThinking = ""
+        state.code.agentStreamingProse = ""
+        state.code.agentStreamingStatus = nil
+        if let idx = state.code.agentSessions.firstIndex(where: { $0.id == sessionID }),
+            state.code.agentSessions[idx].statusRaw == "working"
+        {
+            state.code.agentSessions[idx].statusRaw = "readyForReview"
+        }
+        state.code.syncSessionSummaries()
+        persistWorkspace()
+    }
+
+    private static func buildCodeAgentWireHistory(
+        turns: [ClaudeCodeAgentTurn], includeImageURLs: Bool
+    ) -> [[String: Any]] {
+        var wire: [[String: Any]] = []
+        for turn in turns {
+            switch turn.role {
+            case .user:
+                let msgText =
+                    turn.text.isEmpty && !turn.attachments.isEmpty
+                    ? "Inspect the attached file(s)/image(s) imported into the workspace."
+                    : turn.text
+                wire.append(
+                    OpenAICompatibleClient.buildWireMessage(
+                        role: "user", text: msgText, payloads: turn.attachments,
+                        includeImageURLs: includeImageURLs))
+            case .assistant:
+                let rawContent = turn.rawModelOutput.isEmpty ? turn.text : turn.rawModelOutput
+                wire.append(["role": "assistant", "content": rawContent])
+                let finishedExecs = turn.toolExecutions.filter { $0.status != .awaitingApproval }
+                if !finishedExecs.isEmpty {
+                    let xmlFeedback = ClaudeXMLToolParser.formatToolResults(finishedExecs)
+                    wire.append(["role": "user", "content": xmlFeedback])
+                }
+            }
+        }
+        return wire
+    }
+
+    // MARK: - Routines Management & Execution
+
+    private func handleRoutineAction(_ routineAction: RoutineAction) {
+        switch routineAction {
+        case .draftRoutine(let description):
+            draftRoutineWithAI(description: description)
+        case .create(let draft):
+            let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let inst = draft.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !inst.isEmpty else { return }
+            let schedText: String
+            if let sched = draft.schedule {
+                schedText = String(format: "%@ at %02d:%02d", sched.repeats.rawValue, sched.hour, sched.minute)
+            } else {
+                schedText = "Manual trigger"
+            }
+            let routine = ClaudePersistedRoutine(
+                name: name, instructions: inst, repository: draft.repository, scheduleSummary: schedText)
+            state.code.routines.savedRoutines.insert(routine, at: 0)
+            state.code.routines.reduce(.cancel)
+            persistWorkspace()
+        case .toggleActive(let id):
+            if let idx = state.code.routines.savedRoutines.firstIndex(where: { $0.id == id }) {
+                state.code.routines.savedRoutines[idx].active.toggle()
+                persistWorkspace()
+            }
+        case .deleteRoutine(let id):
+            state.code.routines.savedRoutines.removeAll { $0.id == id }
+            persistWorkspace()
+        case .runNow(let id):
+            guard let idx = state.code.routines.savedRoutines.firstIndex(where: { $0.id == id }) else { return }
+            let routine = state.code.routines.savedRoutines[idx]
+            let fmt = DateFormatter()
+            fmt.timeStyle = .short
+            state.code.routines.savedRoutines[idx].lastRunSummary = "Last run at \(fmt.string(from: Date()))"
+            state.code.reduce(.closeRoutines)
+            var taskDraft = state.code.draft
+            taskDraft.text = "[Routine: \(routine.name)]\n\(routine.instructions)"
+            taskDraft.pendingAttachments = []
+            startNewCodeAgentSession(from: taskDraft)
+        default:
+            break
+        }
+    }
+
+    private func draftRoutineWithAI(description: String) {
+        let cleaned = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let byok = state.settings.apiProvider.configuration
+        guard byok.isEnabled, byok.isReady else {
+            var fallback = RoutineDraft()
+            fallback.name = ClaudeConversationSummary.makeTitle(from: cleaned)
+            fallback.instructions = cleaned
+            fallback.schedule = RoutineSchedule(repeats: .weekdays, hour: 9, minute: 0)
+            state.code.routines.populateDraftAndOpenManual(fallback)
+            return
+        }
+        state.code.routines.isDraftingWithAI = true
+        routineDraftTask?.cancel()
+        routineDraftTask = Task { @MainActor in
+            var generated = RoutineDraft()
+            generated.name = ClaudeConversationSummary.makeTitle(from: cleaned)
+            generated.instructions = cleaned
+            generated.schedule = RoutineSchedule(repeats: .weekdays, hour: 9, minute: 0)
+            let prompt =
+                "Convert this automation request into concise, actionable software agent instructions "
+                + "(plain text, 2-4 sentences, no markdown headings):\n\n\(cleaned)"
+            if let refined = try? await OpenAICompatibleClient.completeWireConversation(
+                configuration: byok,
+                systemPrompt: "You write concise automation prompts for a coding agent.",
+                wireMessages: [["role": "user", "content": prompt]],
+                fallbackWireMessagesWithoutImages: nil,
+                onProgress: { _, _ in }),
+                !refined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                generated.instructions = refined.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            state.code.routines.isDraftingWithAI = false
+            state.code.routines.populateDraftAndOpenManual(generated)
+        }
+    }
+
+    // MARK: - BYOK, Memory & Chat Assistant Execution
 
     private func handleBYOKAction(_ byokAction: ClaudeBYOKAction) {
         switch byokAction {
@@ -577,7 +1257,6 @@ struct ClaudeDemoApp: App {
         guard let responseID = state.responseID else { return }
         responseTask?.cancel()
 
-        // Preserve fixture reply ONLY when launched in XCTest / demo fixture mode without BYOK enabled
         let byok = state.settings.apiProvider.configuration
         if isDemoFixtureMode && !byok.isEnabled {
             responseTask = Task { @MainActor in
@@ -598,17 +1277,26 @@ struct ClaudeDemoApp: App {
         let history = state.messages
         let forceWebSearch = state.webSearchEnabled
         let systemPrompt = buildWorkspaceSystemPrompt(byok: byok)
-        let payloadsSnapshot = messageAttachmentPayloads
 
         responseTask = Task { @MainActor in
             await runRealAssistantTurn(
                 byok: byok,
                 messages: history,
-                attachmentPayloadsByMessage: payloadsSnapshot,
                 forceWebSearch: forceWebSearch,
                 workspaceSystemPrompt: systemPrompt,
                 responseID: responseID)
             saveActiveConversationIfNeeded()
+            if state.voiceActive {
+                if !state.voiceOutputMuted, let lastAssistant = state.messages.last(where: { $0.role == .assistant }) {
+                    speechController.speakAndNotify(id: lastAssistant.id, text: lastAssistant.text) {
+                        if state.voiceActive && state.voiceInputEnabled {
+                            beginHandsFreeVoiceListening()
+                        }
+                    }
+                } else if state.voiceInputEnabled {
+                    beginHandsFreeVoiceListening()
+                }
+            }
         }
     }
 
@@ -647,91 +1335,49 @@ struct ClaudeDemoApp: App {
     private func runRealAssistantTurn(
         byok: ClaudeBYOKConfiguration,
         messages: [ChatMessage],
-        attachmentPayloadsByMessage: [UUID: [ClaudeAttachmentPayload]],
         forceWebSearch: Bool,
         workspaceSystemPrompt: String,
         responseID: UUID
     ) async {
         let latestRaw = messages.last(where: { $0.role == .user })?.text ?? ""
-        let slash = ClaudeSlashCommand.parse(latestRaw)
 
-        // 1. Direct calculator command works instantly with or without BYOK
-        if case .calculate(let expr) = slash {
-            switch ClaudeAgentTools.evaluateMath(expr) {
-            case .success(let val):
-                let formatted = val.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", val) : "\(val)"
-                state.appendResponse("**Result:** `\(expr)` = **\(formatted)**", responseID: responseID)
-            case .failure(let err):
-                state.appendResponse(
-                    "Could not evaluate `\(expr)`: \(err.localizedDescription)", responseID: responseID)
-            }
-            state.finishResponse(responseID: responseID)
-            return
-        }
-
-        // 2. Keyless / Offline mode when BYOK is disabled or incomplete
         guard byok.isEnabled, byok.isReady else {
-            await handleWithoutBYOK(slash: slash, latestRaw: latestRaw, responseID: responseID)
+            await handleWithoutBYOK(latestRaw: latestRaw, responseID: responseID)
             return
         }
 
-        // 3. Prepare transformed messages & optional DuckDuckGo web context
-        var preparedMessages = messages
         var extraContextBlocks: [String] = []
+        let hasAttachments = messages.last(where: { $0.role == .user })?.attachmentPayloads.isEmpty == false
 
-        if case .htmlApp(let appPrompt) = slash, let lastIdx = preparedMessages.indices.last {
-            preparedMessages[lastIdx].text =
-                "Build a complete, polished, mobile-friendly, interactive single-file HTML5 + CSS + JavaScript "
-                + "application inside a single ```html code block for the following request:\n\n\(appPrompt)"
-        }
-
-        if case .readURL(let urlString, let question) = slash {
-            state.setStreamingStatus("Reading \(urlString)…", responseID: responseID)
-            do {
-                let page = try await ClaudeDuckDuckGoSearch.fetchWebpageExcerpt(urlString: urlString)
+        // Automatic URL reader when user pastes an http(s) link directly in chat
+        if let detectedURL = Self.extractFirstHTTPURL(in: latestRaw) {
+            state.setStreamingStatus("Reading \(detectedURL)…", responseID: responseID)
+            if let page = try? await ClaudeDuckDuckGoSearch.fetchWebpageExcerpt(urlString: detectedURL) {
                 state.setResponseSources(
-                    [.init(title: page.title, url: urlString, snippet: String(page.content.prefix(180)))],
+                    [.init(title: page.title, url: detectedURL, snippet: String(page.content.prefix(180)))],
                     responseID: responseID)
                 extraContextBlocks.append(
-                    "Webpage content from \(urlString) (Title: \(page.title)):\n\n\(page.content)")
-                if let lastIdx = preparedMessages.indices.last {
-                    preparedMessages[lastIdx].text =
-                        question.isEmpty
-                        ? "Summarize and highlight the key points from \(urlString)."
-                        : question
-                }
-            } catch {
-                extraContextBlocks.append(
-                    "Failed to fetch \(urlString): \(error.localizedDescription). Let the user know.")
+                    "Webpage content from \(detectedURL) (Title: \(page.title)):\n\n\(page.content)")
             }
         }
 
-        let explicitSearchQuery: String? = {
-            if case .search(let q) = slash { return q }
-            return nil
-        }()
         let shouldSearch: Bool = {
-            if explicitSearchQuery != nil { return true }
-            if case .readURL = slash { return false }
-            if case .htmlApp = slash { return forceWebSearch }
             if byok.webSearchMode == .off && !forceWebSearch { return false }
-            if forceWebSearch || byok.webSearchMode == .always { return true }
+            if forceWebSearch || byok.webSearchMode == .always { return !latestRaw.isEmpty }
+            if hasAttachments { return false }
             return ClaudeDuckDuckGoSearch.shouldAutoSearch(prompt: latestRaw)
         }()
 
         if shouldSearch {
-            let query = explicitSearchQuery ?? ClaudeDuckDuckGoSearch.optimizedSearchQuery(from: latestRaw)
+            let query = ClaudeDuckDuckGoSearch.optimizedSearchQuery(from: latestRaw)
             if !query.isEmpty {
                 state.setStreamingStatus("Searching DuckDuckGo for “\(query)”…", responseID: responseID)
                 if let results = try? await ClaudeDuckDuckGoSearch.search(query: query, maxResults: 6),
                     !results.isEmpty
                 {
                     state.setResponseSources(results, responseID: responseID)
-                    let promptBlock = ClaudeDuckDuckGoSearch.formatContextPrompt(query: query, results: results)
-                    extraContextBlocks.append(promptBlock)
-                    if let lastIdx = preparedMessages.indices.last, explicitSearchQuery != nil {
-                        preparedMessages[lastIdx].text = query
-                    }
+                    extraContextBlocks.append(
+                        ClaudeDuckDuckGoSearch.formatContextPrompt(query: query, results: results))
                 }
             }
         }
@@ -743,20 +1389,17 @@ struct ClaudeDemoApp: App {
         do {
             try await OpenAICompatibleClient.complete(
                 configuration: byok,
-                messages: preparedMessages,
-                attachmentPayloadsByMessage: attachmentPayloadsByMessage,
+                messages: messages,
                 systemPrompt: fullSystemPrompt,
                 onStatus: { status in
-                    await MainActor.run { state.setStreamingStatus(status, responseID: responseID) }
+                    state.setStreamingStatus(status, responseID: responseID)
                 },
                 onSources: { newSources in
-                    await MainActor.run { state.setResponseSources(newSources, responseID: responseID) }
+                    state.setResponseSources(newSources, responseID: responseID)
                 },
-                onChunk: { chunk in
-                    await MainActor.run {
-                        state.setStreamingStatus(nil, responseID: responseID)
-                        state.appendResponse(chunk, responseID: responseID)
-                    }
+                onProgress: { chunk, _ in
+                    state.setStreamingStatus(nil, responseID: responseID)
+                    state.appendResponse(chunk, responseID: responseID)
                 })
             guard !Task.isCancelled else { return }
             state.finishResponse(responseID: responseID)
@@ -770,24 +1413,37 @@ struct ClaudeDemoApp: App {
         }
     }
 
+    private static func extractFirstHTTPURL(in text: String) -> String? {
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+            return nil
+        }
+        let matches = detector.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        for match in matches {
+            if let url = match.url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                return url.absoluteString
+            }
+        }
+        return nil
+    }
+
     @MainActor
-    private func handleWithoutBYOK(slash: ClaudeSlashCommand?, latestRaw: String, responseID: UUID) async {
-        if case .search(let query) = slash {
-            state.setStreamingStatus("Searching DuckDuckGo for “\(query)”…", responseID: responseID)
+    private func handleWithoutBYOK(latestRaw: String, responseID: UUID) async {
+        let trimmed = latestRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if state.webSearchEnabled, !trimmed.isEmpty {
+            state.setStreamingStatus("Searching DuckDuckGo for “\(trimmed)”…", responseID: responseID)
             do {
-                let results = try await ClaudeDuckDuckGoSearch.search(query: query, maxResults: 6)
+                let results = try await ClaudeDuckDuckGoSearch.search(query: trimmed, maxResults: 6)
                 if results.isEmpty {
-                    state.appendResponse("No DuckDuckGo results found for **\(query)**.", responseID: responseID)
+                    state.appendResponse("No DuckDuckGo results found for **\(trimmed)**.", responseID: responseID)
                 } else {
                     state.setResponseSources(results, responseID: responseID)
-                    var md = "### DuckDuckGo Results for “\(query)”\n\n"
+                    var md = "### DuckDuckGo Results for “\(trimmed)”\n\n"
                     for (idx, r) in results.enumerated() {
                         md += "\(idx + 1). **[\(r.title)](\(r.url))** — *\(r.domain)*\n"
                         if !r.snippet.isEmpty { md += "   \(r.snippet)\n" }
                         md += "\n"
                     }
-                    md +=
-                        "_Tip: Enable an API key in **Settings → API provider** for AI synthesis over search results._"
+                    md += "_Connect an API key in **Settings → API provider** for AI synthesis._"
                     state.appendResponse(md, responseID: responseID)
                 }
             } catch {
@@ -797,97 +1453,91 @@ struct ClaudeDemoApp: App {
             return
         }
 
-        if case .readURL(let urlString, _) = slash {
-            state.setStreamingStatus("Reading \(urlString)…", responseID: responseID)
-            do {
-                let page = try await ClaudeDuckDuckGoSearch.fetchWebpageExcerpt(
-                    urlString: urlString, maxCharacters: 4000)
-                state.setResponseSources(
-                    [.init(title: page.title, url: urlString, snippet: String(page.content.prefix(160)))],
-                    responseID: responseID)
-                let md = "### \(page.title)\n\nSource: [\(urlString)](\(urlString))\n\n\(page.content)"
-                state.appendResponse(md, responseID: responseID)
-            } catch {
-                state.appendResponse("Could not read webpage: \(error.localizedDescription)", responseID: responseID)
-            }
-            state.finishResponse(responseID: responseID)
-            return
-        }
-
-        if case .htmlApp(let prompt) = slash {
-            let safeTitle = prompt.replacingOccurrences(of: "<", with: "&lt;")
-                .replacingOccurrences(of: ">", with: "&gt;")
-            let starterHTML = """
-                ### Live HTML Preview
-
-                Configure an API key in **Settings → API provider** to generate custom AI apps. Here is an interactive HTML5 canvas preview running live in chat:
-
-                ```html
-                <!doctype html>
-                <html lang="en">
-                <head>
-                  <meta charset="utf-8">
-                  <title>\(safeTitle)</title>
-                  <style>
-                    body { font-family: -apple-system, sans-serif; margin: 0; padding: 20px; background: #141418; color: #f3f3f5; }
-                    .card { background: #1f2028; border: 1px solid #323442; border-radius: 18px; padding: 18px; }
-                    button { background: #cc5c3b; color: #fff; border: 0; border-radius: 999px; padding: 10px 18px; font-size: 15px; font-weight: 600; cursor: pointer; }
-                    .count { font-size: 32px; font-weight: 700; margin: 12px 0; color: #ff8c69; }
-                  </style>
-                </head>
-                <body>
-                  <div class="card">
-                    <div style="font-size:13px;opacity:0.7;">Interactive HTML5 Sandbox</div>
-                    <h2 style="margin:6px 0 4px;">\(safeTitle)</h2>
-                    <div class="count" id="counter">0</div>
-                    <button onclick="document.getElementById('counter').textContent = Number(document.getElementById('counter').textContent) + 1">Tap Counter +1</button>
-                  </div>
-                </body>
-                </html>
-                ```
-                """
-            state.appendResponse(starterHTML, responseID: responseID)
-            state.finishResponse(responseID: responseID)
-            return
-        }
-
-        if state.webSearchEnabled, !latestRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await handleWithoutBYOK(slash: .search(latestRaw), latestRaw: latestRaw, responseID: responseID)
-            return
-        }
-
         let setupGuide = """
-            ### Configure an AI Provider to Start Chatting
+            ### Configure an AI Provider
 
-            No mock responses are active. Connect any **OpenAI-compatible** endpoint in **Settings → API provider**:
-            - **OpenAI**, **OpenRouter**, **Google Gemini**, **Groq**, **DeepSeek**, **Mistral**, **Together AI**, or local **Ollama / LM Studio**.
-
-            **Available right now (even without an API key):**
-            - Tap the **🌐 Globe** button or type `/search <query>` for live **DuckDuckGo Web Search**
-            - Type `/read <https://url>` to extract readable text from any webpage
-            - Type `/calc sqrt(144) + 2^10` for instant math evaluation
-            - Type `/html <title>` or paste any ```` ```html ```` code block to test the **Live HTML Preview**
+            Connect any **OpenAI-compatible** endpoint in **Settings → API provider** to enable full AI chat, \
+            multimodal image & document analysis, Voice conversation, Dispatch, and the XML Code Agent:
+            - **OpenAI**, **OpenRouter**, **Google Gemini**, **Groq**, **DeepSeek**, **Mistral**, **Together AI**, \
+            or local **Ollama / LM Studio**.
             """
         state.appendResponse(setupGuide, responseID: responseID)
         state.finishResponse(responseID: responseID)
     }
 }
 
+private struct ClaudeUI_WidgetImagePicker: UIViewControllerRepresentable {
+    let onCapture: (UIImage) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onCapture: onCapture, onCancel: onCancel) }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .photoLibrary
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        let onCapture: (UIImage) -> Void
+        let onCancel: () -> Void
+
+        init(onCapture: @escaping (UIImage) -> Void, onCancel: @escaping () -> Void) {
+            self.onCapture = onCapture
+            self.onCancel = onCancel
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            if let image = info[.originalImage] as? UIImage {
+                onCapture(image)
+            } else {
+                onCancel()
+            }
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            onCancel()
+        }
+    }
+}
+
 @MainActor
-final class SpeechSynthesizerController {
+final class SpeechSynthesizerController: NSObject, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
     private var activeMessageID: UUID?
+    private var onFinishSpeaking: (@MainActor () -> Void)?
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
 
     func toggleSpeak(id: UUID, text: String) {
         if synthesizer.isSpeaking, activeMessageID == id {
             stop()
             return
         }
+        speakAndNotify(id: id, text: text, onFinish: nil)
+    }
+
+    func speakAndNotify(id: UUID, text: String, onFinish: (@MainActor () -> Void)?) {
         stop()
         let plain = Self.stripMarkdown(text)
-        guard !plain.isEmpty else { return }
+        guard !plain.isEmpty else {
+            onFinish?()
+            return
+        }
         activeMessageID = id
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        onFinishSpeaking = onFinish
+        try? AVAudioSession.sharedInstance().setCategory(
+            .playAndRecord, mode: .default, options: [.defaultToSpeaker, .duckOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
         let utterance = AVSpeechUtterance(string: plain)
         let recognizer = NLLanguageRecognizer()
@@ -900,10 +1550,22 @@ final class SpeechSynthesizerController {
     }
 
     func stop() {
+        onFinishSpeaking = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
         activeMessageID = nil
+    }
+
+    nonisolated func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance
+    ) {
+        Task { @MainActor in
+            let cb = self.onFinishSpeaking
+            self.onFinishSpeaking = nil
+            self.activeMessageID = nil
+            cb?()
+        }
     }
 
     private static func stripMarkdown(_ source: String) -> String {
@@ -962,7 +1624,7 @@ final class LiveSpeechDictationController {
         }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .duckOthers])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
             let engine = AVAudioEngine()
@@ -1191,15 +1853,18 @@ enum OpenAICompatibleClient {
     static func complete(
         configuration: ClaudeBYOKConfiguration,
         messages: [ChatMessage],
-        attachmentPayloadsByMessage: [UUID: [ClaudeAttachmentPayload]],
         systemPrompt: String,
-        onStatus: @escaping @Sendable (String) async -> Void,
-        onSources: @escaping @Sendable ([ClaudeWebSearchResult]) async -> Void,
-        onChunk: @escaping @Sendable (String) async -> Void
+        onStatus: @escaping @MainActor @Sendable (String) -> Void,
+        onSources: @escaping @MainActor @Sendable ([ClaudeWebSearchResult]) -> Void,
+        onProgress: @escaping @MainActor @Sendable (_ delta: String, _ accumulated: String) -> Void
     ) async throws {
         guard let url = configuration.resolvedChatCompletionsURL else { throw OpenAICompatibleError.invalidEndpoint }
         let model = configuration.trimmedModelID
         guard !model.isEmpty else { throw OpenAICompatibleError.missingModel }
+
+        let hasAnyImagePayload = messages.contains { msg in
+            msg.attachmentPayloads.contains { $0.kind == .image && $0.dataURL != nil }
+        }
 
         var wireMessages: [[String: Any]] = []
         if !systemPrompt.isEmpty {
@@ -1207,14 +1872,17 @@ enum OpenAICompatibleClient {
         }
         for message in messages {
             let role = message.role == .user ? "user" : "assistant"
-            let payloads = attachmentPayloadsByMessage[message.id] ?? []
-            wireMessages.append(buildWireMessage(role: role, text: message.text, payloads: payloads))
+            wireMessages.append(
+                buildWireMessage(
+                    role: role, text: message.text, payloads: message.attachmentPayloads, includeImageURLs: true))
         }
 
+        // Only probe OpenAI JSON function-calling when there are NO multimodal image_url blocks
         var collectedSources: [ClaudeWebSearchResult] = []
         let promptText = messages.last(where: { $0.role == .user })?.text ?? ""
         let wantsToolProbe =
-            configuration.enableAgentTools
+            !hasAnyImagePayload
+            && configuration.enableAgentTools
             && (!configuration.streamResponses || Self.promptMayBenefitFromTools(promptText))
         if wantsToolProbe {
             switch try await runAgentToolRoundsIfSupported(
@@ -1229,11 +1897,98 @@ enum OpenAICompatibleClient {
             case .updatedMessages(let updated):
                 wireMessages = updated
             case .directAnswer(let content):
-                await onChunk(content)
+                await onProgress(content, content)
                 return
             }
         }
 
+        let fallbackWithoutImages: [[String: Any]]? =
+            hasAnyImagePayload
+            ? {
+                var fb: [[String: Any]] = []
+                if !systemPrompt.isEmpty { fb.append(["role": "system", "content": systemPrompt]) }
+                for message in messages {
+                    let role = message.role == .user ? "user" : "assistant"
+                    fb.append(
+                        buildWireMessage(
+                            role: role, text: message.text, payloads: message.attachmentPayloads,
+                            includeImageURLs: false))
+                }
+                return fb
+            }()
+            : nil
+
+        _ = try await executeStreamingOrSingleRequest(
+            url: url,
+            model: model,
+            configuration: configuration,
+            wireMessages: wireMessages,
+            fallbackWireMessagesWithoutImages: fallbackWithoutImages,
+            onProgress: onProgress)
+    }
+
+    static func completeWireConversation(
+        configuration: ClaudeBYOKConfiguration,
+        systemPrompt: String,
+        wireMessages: [[String: Any]],
+        fallbackWireMessagesWithoutImages: [[String: Any]]?,
+        onProgress: @escaping @MainActor @Sendable (_ delta: String, _ accumulated: String) -> Void
+    ) async throws -> String {
+        guard let url = configuration.resolvedChatCompletionsURL else { throw OpenAICompatibleError.invalidEndpoint }
+        let model = configuration.trimmedModelID
+        guard !model.isEmpty else { throw OpenAICompatibleError.missingModel }
+
+        var fullMessages: [[String: Any]] = []
+        if !systemPrompt.isEmpty {
+            fullMessages.append(["role": "system", "content": systemPrompt])
+        }
+        fullMessages.append(contentsOf: wireMessages)
+
+        let fullFallback: [[String: Any]]? = fallbackWireMessagesWithoutImages.map { fb in
+            var arr: [[String: Any]] = []
+            if !systemPrompt.isEmpty { arr.append(["role": "system", "content": systemPrompt]) }
+            arr.append(contentsOf: fb)
+            return arr
+        }
+
+        return try await executeStreamingOrSingleRequest(
+            url: url,
+            model: model,
+            configuration: configuration,
+            wireMessages: fullMessages,
+            fallbackWireMessagesWithoutImages: fullFallback,
+            onProgress: onProgress)
+    }
+
+    private static func executeStreamingOrSingleRequest(
+        url: URL,
+        model: String,
+        configuration: ClaudeBYOKConfiguration,
+        wireMessages: [[String: Any]],
+        fallbackWireMessagesWithoutImages: [[String: Any]]?,
+        onProgress: @escaping @MainActor @Sendable (_ delta: String, _ accumulated: String) -> Void
+    ) async throws -> String {
+        do {
+            return try await performSingleAttempt(
+                url: url, model: model, configuration: configuration, wireMessages: wireMessages,
+                onProgress: onProgress)
+        } catch OpenAICompatibleError.httpStatus(let code, _)
+            where (code == 400 || code == 415 || code == 422) && fallbackWireMessagesWithoutImages != nil
+        {
+            // Automatic fallback for text-only models using on-device Vision OCR text!
+            return try await performSingleAttempt(
+                url: url, model: model, configuration: configuration,
+                wireMessages: fallbackWireMessagesWithoutImages!, onProgress: onProgress)
+        }
+    }
+
+    private static func performSingleAttempt(
+        url: URL,
+        model: String,
+        configuration: ClaudeBYOKConfiguration,
+        wireMessages: [[String: Any]],
+        onProgress: @escaping @MainActor @Sendable (_ delta: String, _ accumulated: String) -> Void
+    ) async throws -> String {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 120
@@ -1256,7 +2011,7 @@ enum OpenAICompatibleClient {
                 }
                 throw OpenAICompatibleError.httpStatus(http.statusCode, extractErrorMessage(from: errorBytes))
             }
-            var receivedAny = false
+            var fullText = ""
             for try await rawLine in bytes.lines {
                 try Task.checkCancellation()
                 let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1270,11 +2025,12 @@ enum OpenAICompatibleClient {
                     throw OpenAICompatibleError.httpStatus(500, err)
                 }
                 if let delta = extractContent(from: obj), !delta.isEmpty {
-                    receivedAny = true
-                    await onChunk(delta)
+                    fullText += delta
+                    await onProgress(delta, fullText)
                 }
             }
-            if !receivedAny { throw OpenAICompatibleError.emptyResponse }
+            if fullText.isEmpty { throw OpenAICompatibleError.emptyResponse }
+            return fullText
         } else {
             let (data, response) = try await URLSession.shared.data(for: request)
             try validateHTTP(response: response, data: data)
@@ -1283,27 +2039,44 @@ enum OpenAICompatibleClient {
             else {
                 throw OpenAICompatibleError.emptyResponse
             }
-            await onChunk(content)
+            await onProgress(content, content)
+            return content
         }
     }
 
-    private static func buildWireMessage(
-        role: String, text: String, payloads: [ClaudeAttachmentPayload]
+    static func buildWireMessage(
+        role: String, text: String, payloads: [ClaudeAttachmentPayload], includeImageURLs: Bool
     ) -> [String: Any] {
         guard role == "user", !payloads.isEmpty else {
             return ["role": role, "content": text]
         }
         let textFiles = payloads.filter { $0.kind == .textFile && !$0.textContent.isEmpty }
         let images = payloads.filter { $0.kind == .image && $0.dataURL != nil }
-        var combinedText = text
-        for file in textFiles {
-            combinedText += "\n\n--- File: \(file.fileName) ---\n\(file.textContent)"
+        var sections: [String] = []
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append(text)
         }
-        guard !images.isEmpty else {
+        for file in textFiles {
+            sections.append(
+                "--- Attached File: \(file.fileName) (\(file.mimeType)) ---\n\(file.textContent)")
+        }
+        for img in images {
+            let ocr = img.ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ocr.isEmpty {
+                sections.append(
+                    "--- Text recognized via on-device OCR in \(img.fileName) ---\n\(ocr)")
+            } else if !includeImageURLs {
+                sections.append(
+                    "[Attached image: \(img.fileName) — selected model does not accept image_url inputs "
+                        + "and no readable OCR text was found in the image.]")
+            }
+        }
+        let combinedText = sections.isEmpty ? "Analyze the attached content." : sections.joined(separator: "\n\n")
+        guard includeImageURLs, !images.isEmpty else {
             return ["role": role, "content": combinedText]
         }
         var parts: [[String: Any]] = [
-            ["type": "text", "text": combinedText.isEmpty ? "Analyze the attached image(s)." : combinedText]
+            ["type": "text", "text": combinedText]
         ]
         for img in images {
             if let dataURL = img.dataURL {
@@ -1334,8 +2107,8 @@ enum OpenAICompatibleClient {
         configuration: ClaudeBYOKConfiguration,
         initialMessages: [[String: Any]],
         collectedSources: inout [ClaudeWebSearchResult],
-        onStatus: @escaping @Sendable (String) async -> Void,
-        onSources: @escaping @Sendable ([ClaudeWebSearchResult]) async -> Void
+        onStatus: @escaping @MainActor @Sendable (String) -> Void,
+        onSources: @escaping @MainActor @Sendable ([ClaudeWebSearchResult]) -> Void
     ) async throws -> ToolProbeOutcome {
         let includeSearchTool = configuration.webSearchMode != .off
         let tools = ClaudeAgentTools.openAIToolDefinitions(includeWebSearch: includeSearchTool)
@@ -1403,8 +2176,8 @@ enum OpenAICompatibleClient {
         name: String,
         args: [String: Any],
         collectedSources: inout [ClaudeWebSearchResult],
-        onStatus: @escaping @Sendable (String) async -> Void,
-        onSources: @escaping @Sendable ([ClaudeWebSearchResult]) async -> Void
+        onStatus: @escaping @MainActor @Sendable (String) -> Void,
+        onSources: @escaping @MainActor @Sendable ([ClaudeWebSearchResult]) -> Void
     ) async -> String {
         switch name {
         case "web_search":

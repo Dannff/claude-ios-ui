@@ -144,3 +144,157 @@ import Testing
     store.clearAll()
     #expect(store.load().conversations.isEmpty)
 }
+
+@Test func xmlToolParserExtractsThinkingAndUnescapedCodeCallsAndFormatsResults() {
+    let rawResponse = """
+        <thinking>
+        I should create an interactive HTML page and verify the math helper in JavaScript.
+        </thinking>
+        Creating the requested workspace files now.
+        <tool_call name="write_file">
+        <param name="path">src/index.html</param>
+        <param name="content">
+        <!doctype html>
+        <html><body><div class="card">1 < 2 && 3 > 1</div></body></html>
+        </param>
+        </tool_call>
+        <run_js>
+        <code >const items = [2, 4, 6]; console.log(items.reduce((a, b) => a + b, 0));</code>
+        </run_js>
+        """
+    // Verify canonical <tool_call> with unescaped < and > inside HTML
+    let calls = ClaudeXMLToolParser.extractToolCalls(rawResponse)
+    #expect(!calls.isEmpty)
+    #expect(calls[0].name == "write_file")
+    #expect(calls[0].parameters["path"] == "src/index.html")
+    #expect(calls[0].parameters["content"]?.contains("<div class=\"card\">1 < 2 && 3 > 1</div>") == true)
+
+    let thinking = ClaudeXMLToolParser.extractThinking(rawResponse)
+    #expect(thinking.contains("interactive HTML page"))
+    let prose = ClaudeXMLToolParser.extractVisibleProse(rawResponse)
+    #expect(prose.contains("Creating the requested workspace files now."))
+
+    let shorthand = "<list_files/><web_search>Swift 6 Sendable</web_search>"
+    let shorthandCalls = ClaudeXMLToolParser.extractToolCalls(shorthand)
+    #expect(shorthandCalls.count == 2)
+    #expect(shorthandCalls[0].name == "list_files")
+    #expect(shorthandCalls[1].name == "web_search")
+    #expect(shorthandCalls[1].parameters["query"] == "Swift 6 Sendable")
+
+    let formatted = ClaudeXMLToolParser.formatToolResults([
+        .init(call: calls[0], status: .succeeded, output: "Wrote src/index.html")
+    ])
+    #expect(formatted.contains("<tool_result name=\"write_file\" status=\"ok\">"))
+    #expect(formatted.contains("Wrote src/index.html"))
+}
+
+@Test func codeSandboxWorkspaceExecutesFileToolsJavaScriptAndBlocksTraversal() async {
+    let tempBase = FileManager.default.temporaryDirectory.appendingPathComponent(
+        UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let ws = ClaudeCodeSandboxWorkspace(sessionID: "test-session", baseDirectory: tempBase)
+
+    // Block ../ path traversal
+    #expect(ws.resolveSafeURL(for: "../escape.txt") == nil)
+    let escapeRes = await ws.executeTool(
+        .init(name: "write_file", parameters: ["path": "../escape.txt", "content": "nope"]))
+    #expect(!escapeRes.succeeded)
+
+    // write_file + list_files + read_file + edit_file + search_files + delete_file
+    let writeRes = await ws.executeTool(
+        .init(
+            name: "write_file",
+            parameters: ["path": "app/main.js", "content": "const greeting = 'Hello';\nconsole.log(greeting);"]))
+    #expect(writeRes.succeeded)
+
+    let listRes = await ws.executeTool(.init(name: "list_files"))
+    #expect(listRes.succeeded)
+    #expect(listRes.output.contains("app/main.js"))
+
+    let editRes = await ws.executeTool(
+        .init(
+            name: "edit_file",
+            parameters: [
+                "path": "app/main.js",
+                "old_text": "const greeting = 'Hello';",
+                "new_text": "const greeting = 'Olá Mundo';"
+            ]))
+    #expect(editRes.succeeded)
+
+    let readRes = await ws.executeTool(.init(name: "read_file", parameters: ["path": "app/main.js"]))
+    #expect(readRes.succeeded)
+    #expect(readRes.output.contains("Olá Mundo"))
+
+    let searchRes = await ws.executeTool(.init(name: "search_files", parameters: ["pattern": "Olá"]))
+    #expect(searchRes.succeeded)
+    #expect(searchRes.output.contains("app/main.js:1:"))
+
+    // JavaScriptCore execution via run_js
+    let jsRes = await ws.executeTool(
+        .init(name: "run_js", parameters: ["code": "console.log('sum:', 19 + 23); 6 * 7"]))
+    #expect(jsRes.succeeded)
+    #expect(jsRes.output.contains("sum: 42"))
+    #expect(jsRes.output.contains("=> 42"))
+
+    let delRes = await ws.executeTool(.init(name: "delete_file", parameters: ["path": "app/main.js"]))
+    #expect(delRes.succeeded)
+    #expect(ws.listEntries().isEmpty)
+}
+
+@Test func attachmentExtractorReadsArchivesCodeAndPersistsPayloadsInMessages() throws {
+    let csvData = Data("name,score\nAna,98\nBruno,95\n".utf8)
+    let csvExtracted = ClaudeAttachmentExtractor.extractTextFromArchiveOrData(csvData, fileName: "scores.csv")
+    #expect(csvExtracted?.mimeType == "text/csv")
+    #expect(csvExtracted?.text.contains("Ana,98") == true)
+
+    // Construct an uncompressed (STORED method=0) minimal ZIP container holding word/document.xml (.docx)
+    let docXML = "<w:document><w:body><w:p><w:t>Contrato Assinado 2026</w:t></w:p></w:body></w:document>"
+    let xmlBytes = [UInt8](docXML.utf8)
+    let entryName = [UInt8]("word/document.xml".utf8)
+    var zipBytes: [UInt8] = [
+        0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    ]
+    let sizeLE: [UInt8] = [
+        UInt8(xmlBytes.count & 0xFF), UInt8((xmlBytes.count >> 8) & 0xFF),
+        UInt8((xmlBytes.count >> 16) & 0xFF), UInt8((xmlBytes.count >> 24) & 0xFF)
+    ]
+    zipBytes.append(contentsOf: sizeLE)
+    zipBytes.append(contentsOf: sizeLE)
+    zipBytes.append(contentsOf: [UInt8(entryName.count & 0xFF), UInt8((entryName.count >> 8) & 0xFF), 0x00, 0x00])
+    zipBytes.append(contentsOf: entryName)
+    zipBytes.append(contentsOf: xmlBytes)
+
+    let docxExtracted = ClaudeAttachmentExtractor.extractTextFromArchiveOrData(
+        Data(zipBytes), fileName: "contrato.docx")
+    #expect(docxExtracted?.text == "Contrato Assinado 2026")
+
+    // Verify SessionState + ClaudePersistedMessage retain rich image & document payloads
+    var state = SessionState()
+    let pdfPayload = ClaudeAttachmentPayload(
+        id: "pdf-1", fileName: "relatorio.pdf", kind: .textFile, mimeType: "application/pdf",
+        textContent: "--- Page 1 of 1 ---\nReceita anual: R$ 1.2M", byteCount: 4096)
+    let imgPayload = ClaudeAttachmentPayload(
+        id: "img-1", fileName: "nota.jpg", kind: .image, mimeType: "image/jpeg",
+        base64Data: Data([0xFF, 0xD8, 0xFF, 0xD9]).base64EncodedString(),
+        ocrText: "TOTAL R$ 89,90", aspectRatio: 1.33, byteCount: 2048)
+
+    state.reduce(.attachPayload(pdfPayload))
+    state.reduce(.attachPayload(imgPayload))
+    state.reduce(.send("Analise o relatório e a foto da nota"))
+
+    #expect(state.messages.count == 1)
+    #expect(state.messages[0].text == "Analise o relatório e a foto da nota")
+    #expect(state.messages[0].attachmentPayloads.count == 2)
+    #expect(state.messages[0].media.count == 1)
+
+    let persisted = ClaudePersistedMessage(from: state.messages[0])
+    let encoded = try JSONEncoder().encode(persisted)
+    let decoded = try JSONDecoder().decode(ClaudePersistedMessage.self, from: encoded)
+    let roundTripped = decoded.toChatMessage()
+    #expect(roundTripped.attachmentPayloads == [pdfPayload, imgPayload])
+    #expect(roundTripped.media.count == 1)
+    #expect(roundTripped.attachmentPayloads[1].ocrText == "TOTAL R$ 89,90")
+}
+

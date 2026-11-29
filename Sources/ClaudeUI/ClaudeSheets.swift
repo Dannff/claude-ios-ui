@@ -116,38 +116,64 @@
                         ).font(.system(size: 14)).foregroundStyle(ClaudePalette.secondary).padding(.horizontal, 16)
                     }.padding(.horizontal, 16)
                 } else {
-                    if let activeBYOK = state.settings.apiProvider.activeComposerLabels {
-                        RowGroup {
-                            SheetRow(
-                                title: activeBYOK.model,
-                                symbol: "bolt.horizontal.circle",
-                                detail: "Active BYOK endpoint: \(activeBYOK.provider)",
-                                checked: true,
-                                badge: "Active"
-                            ) {
-                                closePicker()
-                                action(.settings(.open(.profile)))
-                                action(.settings(.apiProvider(.open)))
+                    ScrollView {
+                        VStack(spacing: 14) {
+                            if let activeBYOK = state.settings.apiProvider.activeComposerLabels {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("Active Provider (\(activeBYOK.provider))")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(ClaudePalette.secondary)
+                                        .padding(.horizontal, 8)
+                                    RowGroup {
+                                        let discovered = state.settings.apiProvider.discoveredModels
+                                        let list =
+                                            discovered.contains(activeBYOK.model)
+                                            ? discovered : [activeBYOK.model] + discovered
+                                        ForEach(Array(list.prefix(25).enumerated()), id: \.element) { idx, modelID in
+                                            SheetRow(
+                                                title: modelID,
+                                                symbol: "bolt.horizontal.circle",
+                                                checked: state.settings.apiProvider.configuration.modelID == modelID
+                                            ) {
+                                                action(.selectBYOKModel(modelID))
+                                                closePicker()
+                                            }
+                                            if idx + 1 < min(list.count, 25) { RowDivider() }
+                                        }
+                                        RowDivider()
+                                        SheetRow(
+                                            title: "Provider & API Key Settings…",
+                                            symbol: "slider.horizontal.3",
+                                            chevron: true
+                                        ) {
+                                            closePicker()
+                                            action(.settings(.open(.profile)))
+                                            action(.settings(.apiProvider(.open)))
+                                        }
+                                    }
+                                }
+                            }
+                            RowGroup {
+                                ForEach(ClaudeModel.allCases, id: \.self) { model in
+                                    SheetRow(
+                                        title: voiceContext
+                                            ? model.rawValue.components(separatedBy: " ")[0] : model.rawValue,
+                                        detail: model.detail,
+                                        checked: state.settings.apiProvider.activeComposerLabels == nil
+                                            && state.model == model
+                                    ) {
+                                        action(.selectModel(model))
+                                        closePicker()
+                                    }.accessibilityIdentifier("model.\(model.rawValue)")
+                                    if model != .haiku { RowDivider() }
+                                }
+                            }
+                            RowGroup {
+                                SheetRow(title: "Effort", value: state.effort.rawValue, chevron: true) { effort = true }
+                                    .accessibilityIdentifier("model.effort")
                             }
                         }.padding(.horizontal, 16)
                     }
-                    RowGroup {
-                        ForEach(ClaudeModel.allCases, id: \.self) { model in
-                            SheetRow(
-                                title: voiceContext ? model.rawValue.components(separatedBy: " ")[0] : model.rawValue,
-                                detail: model.detail,
-                                checked: state.settings.apiProvider.activeComposerLabels == nil && state.model == model
-                            ) {
-                                action(.selectModel(model))
-                                closePicker()
-                            }.accessibilityIdentifier("model.\(model.rawValue)")
-                            if model != .haiku { RowDivider() }
-                        }
-                    }.padding(.horizontal, 16)
-                    RowGroup {
-                        SheetRow(title: "Effort", value: state.effort.rawValue, chevron: true) { effort = true }
-                            .accessibilityIdentifier("model.effort")
-                    }.padding(.horizontal, 16)
                 }
                 Spacer(minLength: 0)
             }.background(ClaudePalette.background).foregroundStyle(ClaudePalette.ink)
@@ -161,7 +187,6 @@
         let action: (ClaudeAction) -> Void
         @Environment(\.dismiss) private var dismiss
         @State private var page = "Add to session"
-        @State private var camera = false
         @State private var systemCamera = false
         @State private var showingFileImporter = false
         @State private var selectedPhotoItems: [PhotosPickerItem] = []
@@ -268,11 +293,7 @@
                     ScrollView(.horizontal) {
                         HStack(spacing: 8) {
                             Button {
-                                if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                                    systemCamera = true
-                                } else {
-                                    camera = true
-                                }
+                                systemCamera = true
                             } label: {
                                 VStack(spacing: 7) {
                                     Image(systemName: "camera").font(.system(size: 22))
@@ -375,28 +396,29 @@
                 }
                 .fileImporter(
                     isPresented: $showingFileImporter,
-                    allowedContentTypes: [.plainText, .sourceCode, .json, .xml, .html, .commaSeparatedText, .data],
+                    allowedContentTypes: [.item],
                     allowsMultipleSelection: true
                 ) { result in
                     handleImportedFiles(result)
                 }
                 .fullScreenCover(isPresented: $systemCamera) {
-                    ClaudeSystemCameraPicker { image in
+                    ClaudeSystemImageSourcePicker(
+                        sourceType: UIImagePickerController.isSourceTypeAvailable(.camera)
+                            ? .camera : .photoLibrary
+                    ) { image in
                         let stamp = Int(Date().timeIntervalSince1970)
-                        if let payload = Self.encodeImagePayload(image, fileName: "Camera-\(stamp).jpg") {
-                            action(.attachPayload(payload))
+                        Task {
+                            if let payload = await ClaudeAttachmentExtractor.encodeImagePayload(
+                                image, fileName: "Camera-\(stamp).jpg")
+                            {
+                                action(.attachPayload(payload))
+                            }
+                            systemCamera = false
+                            dismiss()
                         }
-                        systemCamera = false
-                        dismiss()
                     } onCancel: {
                         systemCamera = false
                     }
-                }
-                .fullScreenCover(isPresented: $camera) {
-                    ClaudeCameraView(
-                        onCancel: { camera = false },
-                        onCapture: { _ in camera = false }
-                    ) { SyntheticCameraPreview() }
                 }
         }
 
@@ -405,7 +427,8 @@
             for (idx, item) in items.enumerated() {
                 guard let data = try? await item.loadTransferable(type: Data.self),
                     let image = UIImage(data: data),
-                    let payload = Self.encodeImagePayload(image, fileName: "Photo-\(idx + 1).jpg")
+                    let payload = await ClaudeAttachmentExtractor.encodeImagePayload(
+                        image, fileName: "Photo-\(idx + 1).jpg")
                 else { continue }
                 action(.attachPayload(payload))
             }
@@ -416,50 +439,21 @@
             case .failure(let error):
                 importError = error.localizedDescription
             case .success(let urls):
-                var attachedAny = false
-                for url in urls {
-                    let accessed = url.startAccessingSecurityScopedResource()
-                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    guard let data = try? Data(contentsOf: url) else { continue }
-                    let name = url.lastPathComponent
-                    if let image = UIImage(data: data),
-                        let payload = Self.encodeImagePayload(image, fileName: name)
-                    {
-                        action(.attachPayload(payload))
-                        attachedAny = true
-                    } else if let text =
-                        String(data: data.prefix(64_000), encoding: .utf8)
-                        ?? String(data: data.prefix(64_000), encoding: .isoLatin1)
-                    {
-                        let payload = ClaudeAttachmentPayload(
-                            fileName: name, kind: .textFile, mimeType: "text/plain", textContent: text)
-                        action(.attachPayload(payload))
-                        attachedAny = true
+                Task { @MainActor in
+                    var attachedAny = false
+                    for url in urls {
+                        if let payload = await ClaudeAttachmentExtractor.loadFileURL(url) {
+                            action(.attachPayload(payload))
+                            attachedAny = true
+                        }
+                    }
+                    if attachedAny {
+                        dismiss()
+                    } else {
+                        importError = "Could not extract readable content from the selected file."
                     }
                 }
-                if attachedAny {
-                    dismiss()
-                } else {
-                    importError = "Unsupported or unreadable file format."
-                }
             }
-        }
-
-        static func encodeImagePayload(_ image: UIImage, fileName: String) -> ClaudeAttachmentPayload? {
-            let maxDimension: CGFloat = 1280
-            let size = image.size
-            guard size.width > 0, size.height > 0 else { return nil }
-            let scale = min(1.0, maxDimension / max(size.width, size.height))
-            let targetSize = CGSize(width: round(size.width * scale), height: round(size.height * scale))
-            let renderer = UIGraphicsImageRenderer(size: targetSize)
-            let resized = renderer.image { _ in
-                image.draw(in: CGRect(origin: .zero, size: targetSize))
-            }
-            guard let jpeg = resized.jpegData(compressionQuality: 0.82) else { return nil }
-            let ratio = Double(targetSize.width / max(1, targetSize.height))
-            return ClaudeAttachmentPayload(
-                fileName: fileName, kind: .image, mimeType: "image/jpeg",
-                base64Data: jpeg.base64EncodedString(), aspectRatio: ratio)
         }
     }
 
