@@ -303,11 +303,11 @@ public struct ClaudePersistedEnvironment: Identifiable, Codable, Equatable, Send
 }
 
 public struct ClaudePersistedDispatchMessage: Identifiable, Codable, Equatable, Sendable {
-    public var id: String
+    public var id: UUID
     public var isUser: Bool
     public var text: String
 
-    public init(id: String = UUID().uuidString, isUser: Bool, text: String) {
+    public init(id: UUID = UUID(), isUser: Bool, text: String) {
         self.id = id
         self.isUser = isUser
         self.text = text

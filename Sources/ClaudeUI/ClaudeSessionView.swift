@@ -440,7 +440,7 @@
             return nil
         }
 
-        private func resolvedMediaContent(_ item: ClaudeMedia, _ context: ClaudeMediaContext) -> AnyView {
+        private func resolvedMediaContent(_ item: ClaudeMedia, _ context: ClaudeMediaPresentation) -> AnyView {
             if let payload = findImagePayload(id: item.id),
                 let data = Data(base64Encoded: payload.base64Data),
                 let uiImg = UIImage(data: data)

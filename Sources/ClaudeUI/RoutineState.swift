@@ -51,7 +51,7 @@ public struct RoutineState: Equatable, Sendable {
         switch filter {
         case .all: savedRoutines
         case .active: savedRoutines.filter(\.active)
-        case .paused: savedRoutines.filter { !$0.active }
+        case .inactive: savedRoutines.filter { !$0.active }
         }
     }
     public var canCreate: Bool {
@@ -105,7 +105,7 @@ public struct RoutineState: Equatable, Sendable {
             guard editor == .manual else { return }
             draft.schedule?.setTime(hour: hour, minute: minute)
         case .selectFilter(let value): filter = value
-        case .draftRoutine, .openOption, .create: break
+        case .draftRoutine, .openOption, .create, .toggleActive, .runNow, .deleteRoutine: break
         }
     }
 }

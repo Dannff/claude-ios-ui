@@ -232,9 +232,11 @@
                     ScrollView {
                         VStack(spacing: 14) {
                             if !state.discoveredBYOKModels.isEmpty || !state.activeBYOKModelID.isEmpty {
+                                let hasActive =
+                                    state.activeBYOKModelID.isEmpty
+                                    || state.discoveredBYOKModels.contains(state.activeBYOKModelID)
                                 let byokList =
-                                    state.activeBYOKModelID.isEmpty || state.discoveredBYOKModels.contains(
-                                        state.activeBYOKModelID)
+                                    hasActive
                                     ? state.discoveredBYOKModels
                                     : [state.activeBYOKModelID] + state.discoveredBYOKModels
                                 RowGroup {

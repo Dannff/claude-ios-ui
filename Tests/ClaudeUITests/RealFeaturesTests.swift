@@ -297,4 +297,3 @@ import Testing
     #expect(roundTripped.media.count == 1)
     #expect(roundTripped.attachmentPayloads[1].ocrText == "TOTAL R$ 89,90")
 }
-

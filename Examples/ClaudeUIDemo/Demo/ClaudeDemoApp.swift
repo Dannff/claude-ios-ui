@@ -191,7 +191,7 @@ struct ClaudeDemoApp: App {
 
         // Dispatch state
         let restoredDispatch = snapshot.dispatchMessages.map {
-            DispatchMessage(id: $0.id, isUser: $0.isUser, text: $0.text)
+            DispatchMessage(id: $0.id, text: $0.text, isUser: $0.isUser)
         }
         state.dispatch.replaceHostMessages(restoredDispatch)
         syncDispatchConnectionStatus()
@@ -218,7 +218,7 @@ struct ClaudeDemoApp: App {
     private func syncCodeRepositoriesState() {
         guard !isDemoFixtureMode else { return }
         state.code.draft.repositories = persistedRepositories.map {
-            CodeRepository(id: $0.id, owner: $0.owner, name: $0.name, branch: $0.defaultBranch)
+            CodeRepository(id: $0.id, name: $0.name, owner: $0.owner, branch: $0.defaultBranch)
         }
         var map: [String: [CodeBranch]] = [:]
         for repo in persistedRepositories {
@@ -640,20 +640,21 @@ struct ClaudeDemoApp: App {
         let prompt = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
         state.dispatch.draft = ""
-        state.dispatch.appendHostMessage(.init(id: UUID().uuidString, isUser: true, text: prompt))
+        state.dispatch.appendHostMessage(.init(text: prompt, isUser: true))
 
         let byok = state.settings.apiProvider.configuration
-        let replyID = UUID().uuidString
+        let replyID = UUID()
         guard byok.isEnabled, byok.isReady else {
             state.dispatch.appendHostMessage(
                 .init(
-                    id: replyID, isUser: false,
-                    text: "Configure an API provider in **Settings → API provider** to dispatch autonomous tasks."))
+                    id: replyID,
+                    text: "Configure an API provider in **Settings → API provider** to dispatch autonomous tasks.",
+                    isUser: false))
             persistWorkspace()
             return
         }
 
-        state.dispatch.appendHostMessage(.init(id: replyID, isUser: false, text: ""))
+        state.dispatch.appendHostMessage(.init(id: replyID, text: "", isUser: false))
         state.dispatch.isStreaming = true
         let chatHistory = state.dispatch.messages.dropLast().map {
             ChatMessage(role: $0.isUser ? .user : .assistant, text: $0.text)
@@ -782,7 +783,7 @@ struct ClaudeDemoApp: App {
             persistedRepositories.insert(persisted, at: 0)
             syncCodeRepositoriesState()
             state.code.draft.repository = CodeRepository(
-                id: repoID, owner: owner, name: name, branch: defBranch)
+                id: repoID, name: name, owner: owner, branch: defBranch)
             persistWorkspace()
         }
     }
@@ -1134,11 +1135,14 @@ struct ClaudeDemoApp: App {
         let cleaned = description.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
         let byok = state.settings.apiProvider.configuration
+        var defaultSchedule = RoutineSchedule()
+        defaultSchedule.repeats = .weekdays
+        defaultSchedule.setTime(hour: 9, minute: 0)
         guard byok.isEnabled, byok.isReady else {
             var fallback = RoutineDraft()
             fallback.name = ClaudeConversationSummary.makeTitle(from: cleaned)
             fallback.instructions = cleaned
-            fallback.schedule = RoutineSchedule(repeats: .weekdays, hour: 9, minute: 0)
+            fallback.schedule = defaultSchedule
             state.code.routines.populateDraftAndOpenManual(fallback)
             return
         }
@@ -1148,7 +1152,7 @@ struct ClaudeDemoApp: App {
             var generated = RoutineDraft()
             generated.name = ClaudeConversationSummary.makeTitle(from: cleaned)
             generated.instructions = cleaned
-            generated.schedule = RoutineSchedule(repeats: .weekdays, hour: 9, minute: 0)
+            generated.schedule = defaultSchedule
             let prompt =
                 "Convert this automation request into concise, actionable software agent instructions "
                 + "(plain text, 2-4 sentences, no markdown headings):\n\n\(cleaned)"

@@ -44,9 +44,10 @@ public struct DispatchState: Equatable, Sendable {
     public mutating func appendHostMessage(_ message: DispatchMessage) {
         self.messages.append(message)
     }
-    public mutating func updateHostMessage(id: String, text: String) {
+    public mutating func updateHostMessage(id: UUID, text: String) {
         guard let idx = messages.firstIndex(where: { $0.id == id }) else { return }
-        messages[idx] = DispatchMessage(id: id, isUser: messages[idx].isUser, text: text)
+        messages[idx] = DispatchMessage(
+            id: id, text: text, timestamp: messages[idx].timestamp, isUser: messages[idx].isUser)
     }
     public mutating func finishLoading(_ messages: [DispatchMessage], requestID: UUID) {
         guard loading, loadID == requestID else { return }
