@@ -1,5 +1,7 @@
 #if canImport(UIKit)
+    import PhotosUI
     import SwiftUI
+    import UIKit
 
     struct ClaudeCodeBranchSheet: View {
         @Binding var state: CodeDraftState
@@ -39,8 +41,10 @@
         @Binding var state: CodeDraftState
         let action: (CodeContextAction) -> Void
         let connectorAction: (CodeConnectorAction) -> Void
+        var onAttachPayload: ((ClaudeAttachmentPayload) -> Void)?
         @State private var connectors = false
         @State private var permission = false
+        @State private var selectedPhotoItems: [PhotosPickerItem] = []
         @Environment(\.dismiss) private var dismiss
         var body: some View {
             VStack(spacing: 16) {
@@ -50,9 +54,8 @@
                 } else {
                     SheetHeader(
                         title: permission ? "Select mode" : "Add context", back: permission,
-                        trailing: permission ? nil : "Photos", controlDiameter: 44,
-                        close: { if permission { permission = false } else { dismiss() } },
-                        trailingAction: { action(.photos) })
+                        trailing: nil, controlDiameter: 44,
+                        close: { if permission { permission = false } else { dismiss() } })
                     if permission {
                         RowGroup {
                             ForEach(CodePermission.allCases, id: \.self) { mode in
@@ -73,10 +76,10 @@
                                             Text(mode.rawValue).font(.system(size: 16))
                                             Text(
                                                 mode == .auto
-                                                    ? "Claude handles permission decisions"
+                                                    ? "Execute all XML tools automatically"
                                                     : mode == .acceptEdits
-                                                        ? "Automatically accept all file edits"
-                                                        : "Create a plan before making changes"
+                                                        ? "Require approval before write_file / edit_file"
+                                                        : "Inspect files and produce a plan without writing"
                                             ).font(.system(size: 13)).foregroundStyle(ClaudePalette.secondary)
                                         }.frame(maxWidth: .infinity, alignment: .leading)
                                         if mode == state.permission {
@@ -99,14 +102,15 @@
                                     }.frame(width: 100, height: 100).background(
                                         ClaudePalette.panel, in: .rect(cornerRadius: 28))
                                 }.accessibilityIdentifier("code.context.camera")
-                                ForEach(0..<3) { index in
-                                    Button {
-                                        action(.samplePhoto(index))
-                                    } label: {
-                                        SyntheticPhoto(index: index).frame(width: 100, height: 100).clipShape(
-                                            .rect(cornerRadius: 28))
-                                    }.accessibilityLabel("Sample landscape \(index + 1)")
-                                }
+                                PhotosPicker(
+                                    selection: $selectedPhotoItems, maxSelectionCount: 4, matching: .images
+                                ) {
+                                    VStack(spacing: 7) {
+                                        Image(systemName: "photo.on.rectangle").font(.system(size: 22))
+                                        Text("Photos").font(.system(size: 17))
+                                    }.frame(width: 100, height: 100).background(
+                                        ClaudePalette.panel, in: .rect(cornerRadius: 28))
+                                }.accessibilityIdentifier("code.context.photos")
                             }.padding(.horizontal, 16)
                         }.scrollIndicators(.hidden)
                         RowGroup { SheetRow(title: "Add files", symbol: "doc.badge.arrow.up") { action(.files) } }
@@ -127,6 +131,22 @@
                 }
             }.background(ClaudePalette.background).foregroundStyle(ClaudePalette.ink).presentationDetents([.height(415)]
             ).presentationDragIndicator(.visible).presentationCornerRadius(38)
+                .onChange(of: selectedPhotoItems) { _, items in
+                    guard !items.isEmpty else { return }
+                    Task { @MainActor in
+                        for (idx, item) in items.enumerated() {
+                            if let data = try? await item.loadTransferable(type: Data.self),
+                                let image = UIImage(data: data),
+                                let payload = await ClaudeAttachmentExtractor.encodeImagePayload(
+                                    image, fileName: "CodePhoto-\(idx + 1).jpg")
+                            {
+                                onAttachPayload?(payload)
+                            }
+                        }
+                        selectedPhotoItems = []
+                        dismiss()
+                    }
+                }
         }
     }
 #endif

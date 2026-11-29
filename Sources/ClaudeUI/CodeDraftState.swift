@@ -34,7 +34,8 @@ public enum CodePermission: String, CaseIterable, Sendable {
 @nonexhaustive public enum CodeDraftAction: Equatable, Sendable {
     case connectors(CodeConnectorAction), context(CodeContextAction), selectBranch(String)
     case environment(CodeEnvironmentAction), selectEnvironment(String), selectRepository(String), changeBranch,
-        searchRepositories, connectRepositories
+        searchRepositories, connectRepositories, connectGitHubRepo(String)
+    case attachPayload(ClaudeAttachmentPayload), removePendingAttachment(String), selectBYOKModel(String)
     case edit(String), selectModel(ClaudeModel), selectEffort(CodeEffort), chooseEnvironment, chooseRepository, attach,
         dictate, submit(CodeDraftState)
 }
@@ -49,12 +50,18 @@ public struct CodeDraftState: Equatable, Sendable {
     public var connectors = CodeConnectorState()
     public var availableBranches: [CodeBranch] { repository.flatMap { branchesByRepository[$0.id] } ?? [] }
     public var environments: [CodeEnvironment] = []
+    public var environmentVariablesByID: [String: String] = [:]
     public var selectedEnvironmentID: String?
     public var environmentForm = CodeEnvironmentFormState()
+    public var pendingAttachments: [ClaudeAttachmentPayload] = []
+    public var discoveredBYOKModels: [String] = []
+    public var activeBYOKModelID = ""
     public var model: ClaudeModel = .opus
     public var effort: CodeEffort = .high
     public init() {}
-    public var canSubmit: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    public var canSubmit: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
+    }
     public mutating func reduce(_ action: CodeDraftAction) {
         switch action {
         case .connectors(let value): connectors.reduce(value)
@@ -71,6 +78,13 @@ public struct CodeDraftState: Equatable, Sendable {
         case .selectRepository(let id):
             guard let selected = repositories.first(where: { $0.id == id }) else { return }
             repository = selected
+        case .attachPayload(let payload):
+            pendingAttachments.removeAll { $0.id == payload.id || $0.fileName == payload.fileName }
+            pendingAttachments.append(payload)
+        case .removePendingAttachment(let id):
+            pendingAttachments.removeAll { $0.id == id }
+        case .selectBYOKModel(let modelID):
+            activeBYOKModelID = modelID
         case .selectModel(let value): model = value
         case .selectEffort(let value): effort = value
         default: break

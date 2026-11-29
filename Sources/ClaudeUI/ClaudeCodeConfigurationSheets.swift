@@ -136,11 +136,52 @@
         @Binding var state: CodeDraftState
         let action: (CodeDraftAction) -> Void
         @Environment(\.dismiss) private var dismiss
+        @State private var showingSearch = false
+        @State private var searchQuery = ""
+        @State private var showingConnect = false
+        @State private var repoSlugInput = ""
+
+        private var filteredRepos: [CodeRepository] {
+            let unselected = state.repositories.filter { $0.id != state.repository?.id }
+            let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !q.isEmpty else { return unselected }
+            return unselected.filter {
+                $0.name.localizedCaseInsensitiveContains(q) || $0.owner.localizedCaseInsensitiveContains(q)
+            }
+        }
+
         var body: some View {
             VStack(spacing: 0) {
                 SheetHeader(
                     title: "Repositories (\(state.repository == nil ? 0 : 1))", controlDiameter: 44,
                     close: { dismiss() })
+                if showingConnect {
+                    HStack(spacing: 8) {
+                        Image(systemName: "link").foregroundStyle(ClaudePalette.secondary)
+                        TextField("GitHub owner/repo (e.g. apple/swift)", text: $repoSlugInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("Connect") {
+                            let cleaned = repoSlugInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !cleaned.isEmpty else { return }
+                            action(.connectGitHubRepo(cleaned))
+                            repoSlugInput = ""
+                            showingConnect = false
+                        }.font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(ClaudePalette.orange, in: .capsule)
+                    }.padding(.horizontal, 14).frame(height: 46)
+                        .background(ClaudePalette.panel, in: .capsule)
+                        .padding(.horizontal, 16).padding(.top, 8)
+                }
+                if showingSearch {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(ClaudePalette.secondary)
+                        TextField("Filter connected repositories…", text: $searchQuery)
+                    }.padding(.horizontal, 14).frame(height: 42)
+                        .background(ClaudePalette.panel, in: .capsule)
+                        .padding(.horizontal, 16).padding(.top, 8)
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         if let selected = state.repository {
@@ -148,18 +189,21 @@
                             RowGroup { row(selected, selected: true) }
                         }
                         section("Repositories").padding(.top, 12)
-                        RowGroup {
-                            ForEach(
-                                Array(state.repositories.filter { $0.id != state.repository?.id }.enumerated()),
-                                id: \.element.id
-                            ) { index, repository in
-                                row(repository, selected: false)
-                                if index < state.repositories.filter({ $0.id != state.repository?.id }).count - 1 {
-                                    RowDivider()
+                        if filteredRepos.isEmpty {
+                            Text("Tap 'Connect more' below to link any GitHub owner/repository.")
+                                .font(.system(size: 14)).foregroundStyle(ClaudePalette.secondary)
+                                .padding(.horizontal, 16).padding(.vertical, 8)
+                        } else {
+                            RowGroup {
+                                ForEach(Array(filteredRepos.enumerated()), id: \.element.id) { index, repository in
+                                    row(repository, selected: false)
+                                    if index < filteredRepos.count - 1 {
+                                        RowDivider()
+                                    }
                                 }
                             }
                         }
-                    }.padding(.horizontal, 16).padding(.top, 28).padding(.bottom, 65)
+                    }.padding(.horizontal, 16).padding(.top, 20).padding(.bottom, 75)
                 }.scrollIndicators(.hidden)
             }.background(ClaudePalette.background).foregroundStyle(ClaudePalette.ink).presentationDetents([.large])
                 .presentationDragIndicator(.hidden)
@@ -167,6 +211,7 @@
                     HStack {
                         Button {
                             action(.searchRepositories)
+                            showingSearch.toggle()
                         } label: {
                             Image(systemName: "magnifyingglass").font(.system(size: 20, weight: .light)).frame(
                                 width: 44, height: 44)
@@ -175,11 +220,12 @@
                         Spacer()
                         Button {
                             action(.connectRepositories)
+                            showingConnect.toggle()
                         } label: {
                             Label("Connect more", systemImage: "plus").font(.system(size: 16)).padding(.horizontal, 16)
                                 .frame(height: 44)
                         }.glassEffect(in: .capsule).accessibilityIdentifier("code.repositories.connect")
-                    }.padding(.horizontal, 24).padding(.bottom, 0)
+                    }.padding(.horizontal, 24).padding(.bottom, 8)
                 }
         }
         private func section(_ title: String) -> some View {

@@ -14,7 +14,16 @@
             self.action = action
         }
         public var body: some View {
-            if state.showingNewSession {
+            if let activeSession = state.activeAgentSession {
+                ClaudeCodeSessionView(
+                    session: activeSession,
+                    isRunning: state.isAgentRunning,
+                    streamingThinking: state.agentStreamingThinking,
+                    streamingProse: state.agentStreamingProse,
+                    streamingStatus: state.agentStreamingStatus,
+                    workspace: ClaudeCodeSandboxWorkspace(sessionID: activeSession.id)
+                ) { action(.agentSession($0)) }
+            } else if state.showingNewSession {
                 ClaudeCodeDraftView(state: $state.draft, back: { action(.closeNewSession) }) { action(.editor($0)) }
             } else if state.showingRoutines {
                 ClaudeRoutinesView(state: $state.routines, back: { action(.closeRoutines) }) { action(.routines($0)) }
@@ -25,6 +34,26 @@
         private var home: some View {
             VStack(spacing: 0) {
                 header.padding(.horizontal, 16).padding(.top, -2)
+                if state.showingSearchBar {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(ClaudePalette.secondary)
+                        TextField(
+                            "Search Code sessions…",
+                            text: Binding(
+                                get: { state.searchQuery },
+                                set: { action(.editSearchQuery($0)) })
+                        )
+                        if !state.searchQuery.isEmpty {
+                            Button {
+                                action(.editSearchQuery(""))
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(ClaudePalette.secondary)
+                            }.buttonStyle(.plain)
+                        }
+                    }.padding(.horizontal, 14).frame(height: 40)
+                        .background(ClaudePalette.panel, in: .capsule)
+                        .padding(.horizontal, 20).padding(.top, 8)
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         Text("Devices").font(.system(size: 15)).foregroundStyle(ClaudePalette.secondary).padding(
@@ -56,7 +85,15 @@
                         Text("Sessions").font(.system(size: 15)).foregroundStyle(ClaudePalette.secondary).padding(
                             .top, 30
                         ).padding(.bottom, 26)
-                        LazyVStack(spacing: 0) { ForEach(state.visibleSessions) { session in sessionRow(session) } }
+                        if state.visibleSessions.isEmpty {
+                            Text("Start a new Code session to write, edit, test, and preview files with XML tools.")
+                                .font(.system(size: 15)).foregroundStyle(ClaudePalette.secondary)
+                                .padding(.vertical, 8)
+                        } else {
+                            LazyVStack(spacing: 0) {
+                                ForEach(state.visibleSessions) { session in sessionRow(session) }
+                            }
+                        }
                     }.padding(.horizontal, 24).padding(.bottom, 70)
                 }.scrollIndicators(.hidden).accessibilityIdentifier("code.sessions")
             }.foregroundStyle(ClaudePalette.ink).background(ClaudePalette.codeBackground)
@@ -125,6 +162,17 @@
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(height: 71, alignment: .top).contentShape(.rect)
             }.buttonStyle(.plain).accessibilityIdentifier("code.session.\(session.id)")
+                .contextMenu {
+                    Button(
+                        session.archived ? "Unarchive" : "Archive",
+                        systemImage: session.archived ? "tray.and.arrow.up" : "archivebox"
+                    ) {
+                        action(.toggleArchiveSession(session.id))
+                    }
+                    Button("Delete", systemImage: "trash", role: .destructive) {
+                        action(.deleteSession(session.id))
+                    }
+                }
         }
         @ViewBuilder private func statusIcon(_ status: CodeSessionStatus) -> some View {
             switch status {

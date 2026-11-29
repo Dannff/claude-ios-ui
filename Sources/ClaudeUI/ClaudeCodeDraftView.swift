@@ -1,5 +1,7 @@
 #if canImport(UIKit)
     import SwiftUI
+    import UIKit
+    import UniformTypeIdentifiers
 
     struct ClaudeCodeDraftView: View {
         @Binding var state: CodeDraftState
@@ -10,6 +12,8 @@
         @State private var repositories = false
         @State private var branches = false
         @State private var context = false
+        @State private var showingCamera = false
+        @State private var showingFileImporter = false
         @FocusState private var focused: Bool
         var body: some View {
             VStack(spacing: 0) {
@@ -68,7 +72,27 @@
                         }.menuOrder(.fixed).glassEffect(in: .capsule).accessibilityIdentifier("code.draft.repository")
                         Spacer(minLength: 0)
                     }
-                    VStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if !state.pendingAttachments.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(state.pendingAttachments) { item in
+                                        HStack(spacing: 6) {
+                                            Image(systemName: item.kind == .image ? "photo" : "doc.text")
+                                                .font(.system(size: 12)).foregroundStyle(ClaudePalette.orange)
+                                            Text(item.fileName).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                                            Button {
+                                                action(.removePendingAttachment(item.id))
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .font(.system(size: 13)).foregroundStyle(ClaudePalette.secondary)
+                                            }.buttonStyle(.plain)
+                                        }.padding(.horizontal, 10).padding(.vertical, 6)
+                                            .background(ClaudePalette.panel, in: .capsule)
+                                    }
+                                }
+                            }
+                        }
                         TextField(
                             "Describe a task or ask a question...",
                             text: Binding(get: { state.text }, set: { action(.edit($0)) }), axis: .vertical
@@ -88,7 +112,10 @@
                                 models = true
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text(state.model.rawValue).foregroundStyle(ClaudePalette.ink)
+                                    Text(
+                                        state.activeBYOKModelID.isEmpty
+                                            ? state.model.rawValue : state.activeBYOKModelID
+                                    ).lineLimit(1).foregroundStyle(ClaudePalette.ink)
                                     Text(state.effort.rawValue).foregroundStyle(ClaudePalette.secondary)
                                 }.font(.system(size: 14)).padding(.horizontal, 16).frame(height: 36).background(
                                     ClaudePalette.ink.opacity(0.08), in: .capsule)
@@ -121,7 +148,51 @@
                 .sheet(isPresented: $branches) { ClaudeCodeBranchSheet(state: $state, action: action) }
                 .sheet(isPresented: $context) {
                     ClaudeCodeContextSheet(
-                        state: $state, action: { action(.context($0)) }, connectorAction: { action(.connectors($0)) })
+                        state: $state,
+                        action: { ctxAction in
+                            action(.context(ctxAction))
+                            if ctxAction == .camera {
+                                context = false
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showingCamera = true }
+                            } else if ctxAction == .files {
+                                context = false
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showingFileImporter = true }
+                            }
+                        },
+                        connectorAction: { action(.connectors($0)) },
+                        onAttachPayload: { payload in action(.attachPayload(payload)) })
+                }
+                .fileImporter(
+                    isPresented: $showingFileImporter,
+                    allowedContentTypes: [.item],
+                    allowsMultipleSelection: true
+                ) { result in
+                    if case .success(let urls) = result {
+                        Task { @MainActor in
+                            for url in urls {
+                                if let payload = await ClaudeAttachmentExtractor.loadFileURL(url) {
+                                    action(.attachPayload(payload))
+                                }
+                            }
+                        }
+                    }
+                }
+                .fullScreenCover(isPresented: $showingCamera) {
+                    ClaudeSystemImageSourcePicker(
+                        sourceType: UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .photoLibrary
+                    ) { image in
+                        showingCamera = false
+                        Task { @MainActor in
+                            let stamp = Int(Date().timeIntervalSince1970)
+                            if let payload = await ClaudeAttachmentExtractor.encodeImagePayload(
+                                image, fileName: "CodeCapture-\(stamp).jpg")
+                            {
+                                action(.attachPayload(payload))
+                            }
+                        }
+                    } onCancel: {
+                        showingCamera = false
+                    }
                 }
         }
     }
@@ -158,22 +229,51 @@
                         ).padding(.horizontal, 16)
                     }.padding(.horizontal, 16)
                 } else {
-                    RowGroup {
-                        ForEach(models, id: \.self) { model in
-                            SheetRow(title: model.rawValue, detail: model.detail, checked: model == state.model) {
-                                action(.selectModel(model))
-                                dismiss()
-                            }.accessibilityIdentifier("code.model.\(model.rawValue)")
-                            if model != .haiku { RowDivider() }
-                        }
-                    }.padding(.horizontal, 16)
-                    RowGroup {
-                        SheetRow(title: "Effort", value: state.effort.rawValue, chevron: true) { effort = true }
-                            .accessibilityIdentifier("code.model.effort")
-                    }.padding(.horizontal, 16).padding(.top, 18)
+                    ScrollView {
+                        VStack(spacing: 14) {
+                            if !state.discoveredBYOKModels.isEmpty || !state.activeBYOKModelID.isEmpty {
+                                let hasActive =
+                                    state.activeBYOKModelID.isEmpty
+                                    || state.discoveredBYOKModels.contains(state.activeBYOKModelID)
+                                let byokList =
+                                    hasActive
+                                    ? state.discoveredBYOKModels
+                                    : [state.activeBYOKModelID] + state.discoveredBYOKModels
+                                RowGroup {
+                                    ForEach(Array(byokList.prefix(25).enumerated()), id: \.element) { idx, mid in
+                                        SheetRow(
+                                            title: mid,
+                                            symbol: "bolt.horizontal.circle",
+                                            checked: state.activeBYOKModelID == mid
+                                        ) {
+                                            action(.selectBYOKModel(mid))
+                                            dismiss()
+                                        }
+                                        if idx + 1 < min(byokList.count, 25) { RowDivider() }
+                                    }
+                                }
+                            }
+                            RowGroup {
+                                ForEach(models, id: \.self) { model in
+                                    SheetRow(
+                                        title: model.rawValue, detail: model.detail,
+                                        checked: state.activeBYOKModelID.isEmpty && model == state.model
+                                    ) {
+                                        action(.selectModel(model))
+                                        dismiss()
+                                    }.accessibilityIdentifier("code.model.\(model.rawValue)")
+                                    if model != .haiku { RowDivider() }
+                                }
+                            }
+                            RowGroup {
+                                SheetRow(title: "Effort", value: state.effort.rawValue, chevron: true) { effort = true }
+                                    .accessibilityIdentifier("code.model.effort")
+                            }
+                        }.padding(.horizontal, 16)
+                    }
                 }
                 Spacer(minLength: 0)
-            }.background(ClaudePalette.background).foregroundStyle(ClaudePalette.ink).presentationDetents([.height(415)]
+            }.background(ClaudePalette.background).foregroundStyle(ClaudePalette.ink).presentationDetents([.height(455)]
             ).presentationDragIndicator(.visible).presentationCornerRadius(38)
         }
     }

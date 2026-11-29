@@ -39,17 +39,62 @@
                             "routines.filter")
                     }
                 }.frame(height: 48).padding(.horizontal, 16).padding(.top, -2)
-                GeometryReader { geo in
-                    VStack(spacing: 18) {
-                        Image(systemName: "clock").font(.system(size: 20, weight: .light)).frame(width: 48, height: 48)
-                            .background(ClaudePalette.panel, in: .circle)
-                        VStack(spacing: 4) {
-                            Text("No routines yet").font(.system(size: 18))
-                            Text("Routines run Claude on a schedule and will show up here").font(.system(size: 16))
-                                .multilineTextAlignment(.center)
-                        }
-                    }.foregroundStyle(ClaudePalette.secondary).padding(.horizontal, 36).frame(maxWidth: .infinity)
-                        .position(x: geo.size.width / 2, y: geo.size.height * 0.505)
+                if state.visibleRoutines.isEmpty {
+                    GeometryReader { geo in
+                        VStack(spacing: 18) {
+                            Image(systemName: "clock").font(.system(size: 20, weight: .light))
+                                .frame(width: 48, height: 48)
+                                .background(ClaudePalette.panel, in: .circle)
+                            VStack(spacing: 4) {
+                                Text("No routines yet").font(.system(size: 18))
+                                Text("Routines run Code Agent tasks and will show up here").font(.system(size: 16))
+                                    .multilineTextAlignment(.center)
+                            }
+                        }.foregroundStyle(ClaudePalette.secondary).padding(.horizontal, 36).frame(maxWidth: .infinity)
+                            .position(x: geo.size.width / 2, y: geo.size.height * 0.505)
+                    }
+                } else {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            ForEach(state.visibleRoutines) { routine in
+                                HStack(alignment: .top, spacing: 12) {
+                                    Circle().fill(routine.active ? Color.green : ClaudePalette.secondary)
+                                        .frame(width: 8, height: 8).padding(.top, 6)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(routine.name).font(.system(size: 17, weight: .semibold))
+                                        Text(routine.scheduleSummary)
+                                            .font(.system(size: 13)).foregroundStyle(ClaudePalette.secondary)
+                                        Text(routine.instructions).font(.system(size: 14)).lineLimit(2)
+                                            .foregroundStyle(ClaudePalette.ink.opacity(0.85))
+                                        if let last = routine.lastRunSummary {
+                                            Text(last).font(.system(size: 12)).foregroundStyle(ClaudePalette.orange)
+                                        }
+                                    }.frame(maxWidth: .infinity, alignment: .leading)
+                                    Button {
+                                        action(.runNow(routine.id))
+                                    } label: {
+                                        Label("Run", systemImage: "play.fill")
+                                            .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                                            .padding(.horizontal, 12).padding(.vertical, 8)
+                                            .background(ClaudePalette.orange, in: .capsule)
+                                    }.buttonStyle(.plain)
+                                }
+                                .padding(16)
+                                .background(ClaudePalette.panel, in: .rect(cornerRadius: 22))
+                                .contextMenu {
+                                    Button(
+                                        routine.active ? "Pause routine" : "Activate routine",
+                                        systemImage: routine.active ? "pause" : "play"
+                                    ) {
+                                        action(.toggleActive(routine.id))
+                                    }
+                                    Button("Delete", systemImage: "trash", role: .destructive) {
+                                        action(.deleteRoutine(routine.id))
+                                    }
+                                }
+                            }
+                        }.padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 70)
+                    }
                 }
                 HStack {
                     Spacer()
@@ -91,13 +136,20 @@
                 Button {
                     action(.draftRoutine(state.description))
                 } label: {
-                    Label("Draft routine", systemImage: "bolt").font(.system(size: 18, weight: .medium))
+                    Label(
+                        state.isDraftingWithAI ? "Drafting with AI…" : "Draft routine",
+                        systemImage: "bolt"
+                    ).font(.system(size: 18, weight: .medium))
                         .foregroundStyle(.black).frame(maxWidth: .infinity).frame(height: 48).background(
                             .white.opacity(
-                                state.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.55 : 1),
+                                state.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    || state.isDraftingWithAI ? 0.55 : 1),
                             in: .capsule)
-                }.disabled(state.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityIdentifier("routine.draft")
+                }.disabled(
+                    state.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || state.isDraftingWithAI
+                )
+                .accessibilityIdentifier("routine.draft")
                 Button {
                     action(.manualSetup)
                 } label: {

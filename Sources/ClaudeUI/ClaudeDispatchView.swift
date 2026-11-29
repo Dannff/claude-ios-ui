@@ -45,11 +45,21 @@
                                             .frame(height: 5)
                                     }
                                 }
-                                Text(message.text).font(.custom(typography.serifName, size: 20)).lineSpacing(6).frame(
-                                    maxWidth: .infinity, alignment: message.isUser ? .trailing : .leading
-                                ).textSelection(.enabled)
+                                if message.isUser {
+                                    Text(message.text).font(.custom(typography.serifName, size: 20)).lineSpacing(6)
+                                        .frame(maxWidth: .infinity, alignment: .trailing)
+                                        .textSelection(.enabled)
+                                } else {
+                                    ClaudeMarkdownView(
+                                        message.text, theme: .init(serifName: typography.serifName)
+                                    ) { mdAction in
+                                        if case .copyCode(let code) = mdAction {
+                                            UIPasteboard.general.string = code
+                                        }
+                                    }
+                                }
                             }
-                        }.padding(.horizontal, 16).padding(.top, 82).padding(.bottom, 24)
+                        }.padding(.horizontal, 16).padding(.top, 44).padding(.bottom, 24)
                     }.scrollDismissesKeyboard(.interactively).accessibilityIdentifier("dispatch.messages")
                 }
                 composer.padding(.horizontal, 16).padding(.bottom, 8)
@@ -78,6 +88,14 @@
                     }.glassEffect(in: .circle).accessibilityLabel("Open sidebar").accessibilityIdentifier(
                         "sidebar.open")
                     Spacer()
+                    if !state.messages.isEmpty {
+                        Button {
+                            action(.clearHistory)
+                        } label: {
+                            Image(systemName: "trash").font(.system(size: 17, weight: .light))
+                                .frame(width: 44, height: 44)
+                        }.glassEffect(in: .circle).accessibilityLabel("Clear Dispatch")
+                    }
                 }
             }.frame(height: 48)
         }
@@ -92,14 +110,23 @@
                 TextField("Dispatch any task", text: $state.draft, axis: .vertical).font(.system(size: 16)).lineLimit(
                     1...8
                 ).accessibilityIdentifier("dispatch.draft")
-                Button {
-                    action(.submit(state.draft))
-                } label: {
-                    Image(systemName: "arrow.up").font(.system(size: 19)).frame(width: 36, height: 36).background(
-                        ClaudePalette.orange, in: .circle)
-                }.buttonStyle(.plain).disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .opacity(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.4 : 1)
-                    .accessibilityLabel("Send task").accessibilityIdentifier("dispatch.send")
+                if state.isStreaming {
+                    Button {
+                        action(.stop)
+                    } label: {
+                        Image(systemName: "stop.fill").font(.system(size: 16)).frame(width: 36, height: 36)
+                            .background(ClaudePalette.orange, in: .circle)
+                    }.buttonStyle(.plain)
+                } else {
+                    Button {
+                        action(.submit(state.draft))
+                    } label: {
+                        Image(systemName: "arrow.up").font(.system(size: 19)).frame(width: 36, height: 36).background(
+                            ClaudePalette.orange, in: .circle)
+                    }.buttonStyle(.plain).disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .opacity(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.4 : 1)
+                        .accessibilityLabel("Send task").accessibilityIdentifier("dispatch.send")
+                }
             }.padding(8).glassEffect(in: .rect(cornerRadius: 29))
         }
     }
